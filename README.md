@@ -24,7 +24,7 @@ A **100% portable, zero-dependency, offline** web application that connects to y
 ## Quick Start / اجرای سریع
 
 ### Option 1: Download Portable Release (توصیه‌شده)
-1. Download the latest portable `.zip` from the [**Releases**](../../releases) page.
+1. Download the latest portable `.zip` from the [**Releases**](https://github.com/saeedaliakbari4j/logAnalysisAI/releases/latest) page.
 2. Extract the archive anywhere.
 3. Make sure [Ollama](https://ollama.com/) is installed and running locally with at least one chat model pulled (e.g. `ollama pull gemma4` or `ollama pull qwen3`).
 4. Run:
@@ -37,7 +37,7 @@ A **100% portable, zero-dependency, offline** web application that connects to y
 
 ### Option 2: Run from Source
 ```bash
-git clone https://github.com/saeedaliakbari/logAnalysisAI.git
+git clone https://github.com/saeedaliakbari4j/logAnalysisAI.git
 cd logAnalysisAI
 python app.py
 ```
