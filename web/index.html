@@ -140,6 +140,15 @@
           <div class="ai-controls">
             <div class="control-row">
               <div class="field-group">
+                <label for="strategySelect" data-i18n="strategyLabel">استراتژی سرعت و عمق تحلیل</label>
+                <select id="strategySelect">
+                  <option value="smart" data-i18n="stratSmart">هوشمند و فوق‌سریع کل لاگ (توصیه‌شده - چند ثانیه)</option>
+                  <option value="errors_only" data-i18n="stratErrors">تمرکز سریع فقط روی خطاها و بحران‌ها</option>
+                  <option value="exhaustive" data-i18n="stratExhaustive">بررسی خط‌به‌خط تمام بخش‌ها (موازی - زمان‌بر)</option>
+                </select>
+              </div>
+
+              <div class="field-group">
                 <label for="presetSelect" data-i18n="presetLabel">نوع تحلیل</label>
                 <select id="presetSelect">
                   <option value="comprehensive" data-i18n="presetComp">تحلیل جامع کل لاگ (پیشنهادی)</option>
@@ -160,12 +169,17 @@
 
               <div class="field-group">
                 <label for="chunkCharsInput" data-i18n="chunkSizeLabel">حجم هر بخش (کاراکتر)</label>
-                <input id="chunkCharsInput" type="number" min="3000" max="60000" step="1000" value="12000" dir="ltr" />
+                <input id="chunkCharsInput" type="number" min="4000" max="80000" step="2000" value="24000" dir="ltr" />
               </div>
 
               <div class="field-group">
                 <label for="numCtxInput" data-i18n="numCtxLabel">پنجره کانتکست (num_ctx)</label>
-                <input id="numCtxInput" type="number" min="2048" max="131072" step="1024" value="8192" dir="ltr" />
+                <input id="numCtxInput" type="number" min="2048" max="131072" step="1024" value="16384" dir="ltr" />
+              </div>
+
+              <div class="field-group">
+                <label for="parallelWorkersInput" data-i18n="workersLabel">پردازش موازی</label>
+                <input id="parallelWorkersInput" type="number" min="1" max="4" step="1" value="2" dir="ltr" />
               </div>
             </div>
 

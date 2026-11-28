@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT))
 
 from app import PortableLogHandler, build_sample_log
 from log_analyzer import (
+    build_smart_digest,
     chunk_log_entries,
     decode_log_bytes,
     filter_entries,
@@ -76,6 +77,30 @@ class LogAnalyzerTests(unittest.TestCase):
         self.assertEqual(regex_res["total"], 2)
         excerpts = search_relevant_excerpts(parsed, "Why did OutOfMemoryError happen?")
         self.assertIn("OutOfMemoryError", excerpts)
+
+    def test_smart_digest_compresses_9mb_log_fast(self) -> None:
+        # Simulate a ~9 MB repetitive portal log (~80,000 lines)
+        info_line = "2026-11-28 09:00:00,100 INFO  [http-nio-8080-exec-1] com.pld.portal.AccessLog - \"GET /api/v1/health HTTP/1.1\" 200 12ms ip=10.12.4.15\n"
+        err_block = (
+            "2026-11-28 09:05:11,222 ERROR [http-nio-8080-exec-3] com.pld.portal.orders.InvoiceService - Timeout for orderId=ORD-1001\n"
+            "java.sql.SQLTransientConnectionException: Connection timed out\n"
+            "\tat com.zaxxer.hikari.pool.HikariPool.getConnection(HikariPool.java:197)\n"
+        )
+        chunk_block = (info_line * 800) + err_block
+        raw = chunk_block * 100  # ~9 MB
+        self.assertGreater(len(raw), 8_000_000)
+
+        import time
+        t0 = time.time()
+        parsed = parse_log_text("big9mb", "portal-9mb.log", raw, len(raw.encode("utf-8")))
+        digest = build_smart_digest(parsed, max_chars=24000)
+        elapsed = time.time() - t0
+
+        self.assertLess(elapsed, 5.0)
+        self.assertEqual(parsed.summary["levels"]["ERROR"], 100)
+        self.assertLessEqual(len(digest), 2)
+        combined = "\n".join(c["text"] for c in digest)
+        self.assertIn("SQLTransientConnectionException", combined)
 
 
 class ServerIntegrationTests(unittest.TestCase):

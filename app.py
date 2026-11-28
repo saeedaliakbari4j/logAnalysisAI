@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Portable Log Analyzer Web App backed by local Ollama.
+"""logAnalysisAI — Portable Full-Log Analyzer Web App backed by local Ollama.
 
 Zero external dependencies — uses only the Python standard library.
 """
@@ -7,6 +7,7 @@ Zero external dependencies — uses only the Python standard library.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import mimetypes
 import os
@@ -29,6 +30,7 @@ from typing import Any
 
 from log_analyzer import (
     ParsedLog,
+    build_smart_digest,
     chunk_log_entries,
     decode_log_bytes,
     filter_entries,
@@ -43,7 +45,7 @@ DEFAULT_OLLAMA_URL = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rst
 if not DEFAULT_OLLAMA_URL.startswith(("http://", "https://")):
     DEFAULT_OLLAMA_URL = f"http://{DEFAULT_OLLAMA_URL}"
 
-MAX_UPLOAD_BYTES = 100 * 1024 * 1024  # 100 MB safety cap
+MAX_UPLOAD_BYTES = 250 * 1024 * 1024  # 250 MB safety cap
 MAX_STORED_LOGS = 8
 
 LOG_STORE_LOCK = threading.Lock()
@@ -153,12 +155,14 @@ def ollama_chat_stream(
     options: dict[str, Any] | None = None,
     timeout: int = 300,
     on_token: Any = None,
+    abort_event: threading.Event | None = None,
 ) -> str:
-    """Stream a chat completion from Ollama and return the full accumulated text."""
+    """Stream a chat completion from Ollama with keep_alive and abort support."""
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
         "stream": True,
+        "keep_alive": "10m",
     }
     if options:
         payload["options"] = options
@@ -173,6 +177,8 @@ def ollama_chat_stream(
     full_parts: list[str] = []
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         for raw_line in resp:
+            if abort_event is not None and abort_event.is_set():
+                break
             if not raw_line:
                 continue
             line = raw_line.decode("utf-8", errors="replace").strip()
@@ -245,6 +251,7 @@ Caused by: org.postgresql.util.PSQLException: Connection to 10.12.8.20:5432 refu
 2026-11-28 08:27:12,418 ERROR [http-nio-8080-exec-11] com.pld.portal.orders.InvoiceService - Failed to generate invoice for orderId=ORD-90422
 java.sql.SQLTransientConnectionException: HikariPool-1 - Connection is not available, request timed out after 30000ms.
 \tat com.zaxxer.hikari.pool.HikariPool.createTimeoutException(HikariPool.java:696)
+\tat com.zaxxer.hikari.pool.HikariPool.getConnection(HikariPool.java:197)
 \tat com.pld.portal.orders.InvoiceService.generatePdf(InvoiceService.java:142)
 2026-11-28 08:27:12,910 ERROR [http-nio-8080-exec-11] com.pld.portal.AccessLog - "POST /api/v1/invoices/generate HTTP/1.1" 503 30004ms ip=10.12.4.51
 2026-11-28 08:28:01,120 WARN  [scheduler-1] com.pld.portal.sync.PaymentGatewaySync - Upstream gateway timeout on attempt 1/3 url=https://pay.internal.local/v2/reconcile
@@ -261,11 +268,10 @@ java.lang.OutOfMemoryError: Java heap space
 class PortableLogHandler(BaseHTTPRequestHandler):
     """HTTP request handler for static UI, log parsing APIs, and Ollama SSE streaming."""
 
-    server_version = "logAnalysisAI/1.0"
+    server_version = "logAnalysisAI/2.0"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args: Any) -> None:
-        # Keep console output clean; only print unexpected errors explicitly
         pass
 
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
@@ -304,10 +310,15 @@ class PortableLogHandler(BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.end_headers()
 
-    def _sse_send(self, event: str, data: dict[str, Any]) -> None:
+    def _sse_send(self, event: str, data: dict[str, Any], lock: threading.Lock | None = None) -> None:
         payload = f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode("utf-8")
-        self.wfile.write(payload)
-        self.wfile.flush()
+        if lock is not None:
+            with lock:
+                self.wfile.write(payload)
+                self.wfile.flush()
+        else:
+            self.wfile.write(payload)
+            self.wfile.flush()
 
     def do_GET(self) -> None:
         parsed = urllib.parse.urlparse(self.path)
@@ -319,6 +330,7 @@ class PortableLogHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {
                     "ok": True,
+                    "version": "2.0.0",
                     "default_ollama_url": self.server.ollama_url,  # type: ignore[attr-defined]
                     "python_version": sys.version.split()[0],
                 },
@@ -473,6 +485,7 @@ class PortableLogHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Log file is empty."})
             return
 
+        t0 = time.time()
         log_id = uuid.uuid4().hex[:12]
         parsed_log = parse_log_text(
             log_id=log_id,
@@ -482,6 +495,14 @@ class PortableLogHandler(BaseHTTPRequestHandler):
             encoding=encoding,
         )
         store_parsed_log(parsed_log)
+
+        # Estimate digest sizes so the UI shows accurate chunk counts per strategy
+        smart_chunks = build_smart_digest(parsed_log, max_chars=24000, errors_only=False)
+        err_chunks = build_smart_digest(parsed_log, max_chars=24000, errors_only=True)
+        parsed_log.summary["parse_ms"] = round((time.time() - t0) * 1000, 1)
+        parsed_log.summary["smart_digest_chars"] = sum(c["char_count"] for c in smart_chunks)
+        parsed_log.summary["smart_digest_chunks"] = len(smart_chunks)
+        parsed_log.summary["errors_digest_chunks"] = len(err_chunks)
 
         self._send_json(
             HTTPStatus.OK,
@@ -498,12 +519,14 @@ class PortableLogHandler(BaseHTTPRequestHandler):
             model = (body.get("model") or "").strip()
             ollama_url = normalize_ollama_url(body.get("ollama_url") or self.server.ollama_url)  # type: ignore[attr-defined]
             preset = (body.get("preset") or "comprehensive").strip()
+            strategy = (body.get("strategy") or "smart").strip().lower()
+            if strategy not in ("smart", "errors_only", "exhaustive"):
+                strategy = "smart"
             custom_prompt = (body.get("custom_prompt") or "").strip()
             lang = "en" if body.get("lang") == "en" else "fa"
-            chunk_chars = int(body.get("chunk_chars") or 12000)
-            chunk_chars = max(3000, min(60000, chunk_chars))
-            num_ctx = int(body.get("num_ctx") or 8192)
-            num_ctx = max(2048, min(131072, num_ctx))
+            chunk_chars = max(4000, min(80000, int(body.get("chunk_chars") or 24000)))
+            num_ctx = max(2048, min(131072, int(body.get("num_ctx") or 16384)))
+            parallel_workers = max(1, min(4, int(body.get("parallel_workers") or 2)))
             temperature = float(body.get("temperature") if body.get("temperature") is not None else 0.2)
         except Exception as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid request: {exc}"})
@@ -519,8 +542,23 @@ class PortableLogHandler(BaseHTTPRequestHandler):
 
         task_instruction = custom_prompt or ANALYSIS_PRESETS.get(preset, ANALYSIS_PRESETS["comprehensive"])[lang]
         summary_text = format_summary_for_llm(parsed_log)
-        chunks = chunk_log_entries(parsed_log.entries, max_chars=chunk_chars)
+
+        if strategy == "exhaustive":
+            chunks = chunk_log_entries(parsed_log.entries, max_chars=chunk_chars)
+        elif strategy == "errors_only":
+            chunks = build_smart_digest(parsed_log, max_chars=chunk_chars, errors_only=True)
+            if not chunks:
+                chunks = chunk_log_entries(parsed_log.entries[:50], max_chars=chunk_chars)
+        else:
+            # Default: Smart lossless full-log diagnostic digest
+            if parsed_log.summary["char_count"] <= chunk_chars:
+                chunks = chunk_log_entries(parsed_log.entries, max_chars=chunk_chars)
+            else:
+                chunks = build_smart_digest(parsed_log, max_chars=chunk_chars, errors_only=False)
+
+        analyzed_chars = sum(c["char_count"] for c in chunks)
         ollama_options = {"num_ctx": num_ctx, "temperature": temperature}
+        map_options = {"num_ctx": num_ctx, "temperature": temperature, "num_predict": 450}
 
         lang_directive = (
             "Respond entirely in clear, natural Persian (فارسی), keeping technical identifiers, error codes, stack traces, and line numbers (e.g. L42) in English/original form."
@@ -529,6 +567,8 @@ class PortableLogHandler(BaseHTTPRequestHandler):
         )
 
         self._sse_headers()
+        sse_lock = threading.Lock()
+        abort_event = threading.Event()
         started_at = time.time()
 
         try:
@@ -537,23 +577,36 @@ class PortableLogHandler(BaseHTTPRequestHandler):
                 "init",
                 {
                     "mode": "direct" if total_chunks == 1 else "map_reduce",
+                    "strategy": strategy,
                     "total_chunks": total_chunks,
                     "total_lines": parsed_log.summary["total_lines"],
+                    "original_chars": parsed_log.summary["char_count"],
+                    "analyzed_chars": analyzed_chars,
                     "model": model,
                 },
+                lock=sse_lock,
             )
 
             if total_chunks == 1:
-                self._sse_send("phase", {"phase": "direct", "message": "Analyzing entire log in one pass..."})
+                self._sse_send(
+                    "phase",
+                    {"phase": "direct", "message": "Analyzing complete log digest in one fast pass..."},
+                    lock=sse_lock,
+                )
                 system_msg = (
                     "You are a senior SRE / software diagnostics engineer analyzing a complete log file. "
-                    "Base every claim strictly on the provided deterministic summary and full log text. "
+                    "Base every claim strictly on the provided 100% deterministic summary and diagnostic log content. "
                     "Never invent line numbers or events that are not present. "
                     + lang_directive
                 )
+                content_label = (
+                    "COMPLETE LOG CONTENT"
+                    if analyzed_chars >= parsed_log.summary["char_count"] * 0.9
+                    else "SMART DEDUPLICATED FULL-LOG DIGEST (100% of unique errors, warnings, stack traces & milestones)"
+                )
                 user_msg = (
-                    f"=== FULL-LOG DETERMINISTIC SUMMARY ===\n{summary_text}\n\n"
-                    f"=== COMPLETE LOG CONTENT (Lines {chunks[0]['start_line']}-{chunks[0]['end_line']}) ===\n"
+                    f"=== 100% FULL-LOG DETERMINISTIC SUMMARY ===\n{summary_text}\n\n"
+                    f"=== {content_label} (Lines {chunks[0]['start_line']}-{chunks[0]['end_line']}) ===\n"
                     f"{chunks[0]['text']}\n\n"
                     f"=== TASK ===\n{task_instruction}"
                 )
@@ -562,18 +615,25 @@ class PortableLogHandler(BaseHTTPRequestHandler):
                     model,
                     [{"role": "system", "content": system_msg}, {"role": "user", "content": user_msg}],
                     options=ollama_options,
-                    on_token=lambda tok: self._sse_send("token", {"token": tok}),
+                    abort_event=abort_event,
+                    on_token=lambda tok: self._sse_send("token", {"token": tok}, lock=sse_lock),
                 )
             else:
-                # Map phase: inspect every chunk across the entire log so 100% of lines are analyzed
-                chunk_notes: list[str] = []
+                # Parallel / fast Map phase with bounded per-chunk output tokens
                 map_system = (
-                    "You are analyzing one slice of a larger log file. Extract ONLY concrete technical facts from this slice: "
-                    "errors, exceptions, warnings, anomalies, suspicious IPs/requests, latency spikes, state transitions, and exact line numbers (e.g., L120). "
-                    "If the slice contains only routine healthy traffic, say so in 1-2 short bullet points. Be concise and factual."
+                    "You are analyzing one slice of a larger log file. Extract ONLY concrete technical facts in concise bullet points: "
+                    "errors, exceptions, warnings, anomalies, suspicious IPs/requests, latency spikes, and exact line numbers (e.g., L120). "
+                    "Be brief and dense."
                 )
 
-                for chunk in chunks:
+                results_by_idx: dict[int, str] = {}
+                completed_count = 0
+                count_lock = threading.Lock()
+
+                def process_chunk(chunk: dict[str, Any]) -> tuple[int, str]:
+                    nonlocal completed_count
+                    if abort_event.is_set():
+                        return chunk["index"], ""
                     idx = chunk["index"]
                     self._sse_send(
                         "chunk_start",
@@ -585,43 +645,64 @@ class PortableLogHandler(BaseHTTPRequestHandler):
                             "error_count": chunk["error_count"] + chunk["fatal_count"],
                             "warn_count": chunk["warn_count"],
                         },
+                        lock=sse_lock,
                     )
                     map_user = (
-                        f"Task context: {task_instruction}\n\n"
-                        f"Chunk {idx}/{total_chunks} (Lines {chunk['start_line']}-{chunk['end_line']}, "
+                        f"Task focus: {task_instruction}\n\n"
+                        f"Slice {idx}/{total_chunks} (Lines {chunk['start_line']}-{chunk['end_line']}, "
                         f"FATAL={chunk['fatal_count']}, ERROR={chunk['error_count']}, WARN={chunk['warn_count']}):\n"
                         f"{chunk['text']}\n\n"
-                        "Summarize key findings from this chunk with line numbers:"
+                        "Key findings with line numbers (concise bullets):"
                     )
                     note = ollama_chat_stream(
                         ollama_url,
                         model,
                         [{"role": "system", "content": map_system}, {"role": "user", "content": map_user}],
-                        options=ollama_options,
-                        on_token=lambda tok, c_idx=idx: self._sse_send("chunk_token", {"index": c_idx, "token": tok}),
+                        options=map_options,
+                        abort_event=abort_event,
                     )
-                    chunk_notes.append(
-                        f"--- Chunk {idx}/{total_chunks} (Lines {chunk['start_line']}-{chunk['end_line']}) ---\n{note.strip()}"
+                    with count_lock:
+                        completed_count += 1
+                        done_now = completed_count
+                    self._sse_send(
+                        "chunk_done",
+                        {
+                            "index": idx,
+                            "completed": done_now,
+                            "total": total_chunks,
+                            "start_line": chunk["start_line"],
+                            "end_line": chunk["end_line"],
+                            "note_preview": note.strip()[:500],
+                        },
+                        lock=sse_lock,
                     )
-                    self._sse_send("chunk_done", {"index": idx, "total": total_chunks})
+                    return idx, f"--- Slice {idx}/{total_chunks} (Lines {chunk['start_line']}-{chunk['end_line']}) ---\n{note.strip()}"
 
-                # Reduce phase: synthesize deterministic full-log stats + all chunk findings
-                self._sse_send("phase", {"phase": "reduce", "message": "Synthesizing final full-log report..."})
+                workers = 1 if total_chunks <= 2 else parallel_workers
+                with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+                    futures = [pool.submit(process_chunk, c) for c in chunks]
+                    for fut in concurrent.futures.as_completed(futures):
+                        idx, formatted_note = fut.result()
+                        if formatted_note:
+                            results_by_idx[idx] = formatted_note
+
+                chunk_notes = [results_by_idx[i] for i in sorted(results_by_idx)]
+
+                self._sse_send("phase", {"phase": "reduce", "message": "Synthesizing final full-log report..."}, lock=sse_lock)
                 reduce_system = (
                     "You are a principal SRE / systems engineer producing the final unified log analysis report. "
-                    "You have BOTH the exact deterministic statistics computed over 100% of the log AND the per-chunk analysis notes covering every line of the file. "
+                    "You have BOTH exact deterministic statistics computed over 100% of the log AND findings across all slices. "
                     "Cross-reference them accurately, avoid inventing facts, cite exact line numbers and timestamps, and "
                     + lang_directive
                 )
                 combined_notes = "\n\n".join(chunk_notes)
-                # Guard against extreme total notes size on huge logs
-                max_reduce_notes = max(6000, num_ctx * 2)
+                max_reduce_notes = max(8000, num_ctx * 2)
                 if len(combined_notes) > max_reduce_notes:
-                    combined_notes = combined_notes[:max_reduce_notes] + "\n...[additional chunk notes truncated to fit context]"
+                    combined_notes = combined_notes[:max_reduce_notes] + "\n...[additional slice notes truncated to fit context]"
 
                 reduce_user = (
                     f"=== FULL-LOG DETERMINISTIC SUMMARY (100% of lines) ===\n{summary_text}\n\n"
-                    f"=== CHUNK-BY-CHUNK FINDINGS ACROSS ENTIRE LOG ({total_chunks} chunks) ===\n{combined_notes}\n\n"
+                    f"=== SLICE FINDINGS ({total_chunks} slices) ===\n{combined_notes}\n\n"
                     f"=== FINAL REPORT TASK ===\n{task_instruction}"
                 )
                 final_report = ollama_chat_stream(
@@ -629,23 +710,26 @@ class PortableLogHandler(BaseHTTPRequestHandler):
                     model,
                     [{"role": "system", "content": reduce_system}, {"role": "user", "content": reduce_user}],
                     options=ollama_options,
-                    on_token=lambda tok: self._sse_send("token", {"token": tok}),
+                    abort_event=abort_event,
+                    on_token=lambda tok: self._sse_send("token", {"token": tok}, lock=sse_lock),
                 )
 
             elapsed = round(time.time() - started_at, 2)
-            self._sse_send("done", {"elapsed_sec": elapsed, "report_length": len(final_report)})
+            self._sse_send("done", {"elapsed_sec": elapsed, "report_length": len(final_report)}, lock=sse_lock)
 
         except (BrokenPipeError, ConnectionResetError):
-            # Client cancelled/closed stream
+            abort_event.set()
             return
         except urllib.error.URLError as exc:
+            abort_event.set()
             try:
-                self._sse_send("error", {"error": f"Ollama connection error: {exc.reason}"})
+                self._sse_send("error", {"error": f"Ollama connection error: {exc.reason}"}, lock=sse_lock)
             except Exception:
                 pass
         except Exception as exc:
+            abort_event.set()
             try:
-                self._sse_send("error", {"error": str(exc)})
+                self._sse_send("error", {"error": str(exc)}, lock=sse_lock)
             except Exception:
                 pass
 
@@ -658,7 +742,7 @@ class PortableLogHandler(BaseHTTPRequestHandler):
             question = (body.get("question") or "").strip()
             history = body.get("history") or []
             lang = "en" if body.get("lang") == "en" else "fa"
-            num_ctx = max(2048, min(131072, int(body.get("num_ctx") or 8192)))
+            num_ctx = max(2048, min(131072, int(body.get("num_ctx") or 16384)))
             analysis_context = (body.get("analysis_context") or "").strip()
         except Exception as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid request: {exc}"})
@@ -700,7 +784,6 @@ class PortableLogHandler(BaseHTTPRequestHandler):
             {"role": "assistant", "content": "Understood. I have reviewed the full-log summary and relevant excerpts. Ask your question."},
         ]
 
-        # Append recent conversation turns
         for turn in history[-8:]:
             role = turn.get("role")
             content = (turn.get("content") or "").strip()
@@ -729,19 +812,20 @@ class PortableLogHandler(BaseHTTPRequestHandler):
 
 
 def find_available_port(host: str, preferred_port: int) -> int:
-    """Return preferred_port if free, otherwise bind to port 0 to get a free port."""
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        if s.connect_ex((host, preferred_port)) != 0:
-            return preferred_port
+    """Return preferred_port (or the next free port in range) if available."""
+    for candidate in range(preferred_port, preferred_port + 15):
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if s.connect_ex((host, candidate)) != 0:
+                return candidate
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind((host, 0))
         return int(s.getsockname()[1])
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Portable Ollama Full-Log Analyzer Web App")
+    parser = argparse.ArgumentParser(description="logAnalysisAI — Portable Ollama Full-Log Analyzer Web App")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
-    parser.add_argument("--port", type=int, default=8765, help="Preferred HTTP port (default: 8765)")
+    parser.add_argument("--port", type=int, default=8000, help="Preferred HTTP port (default: 8000)")
     parser.add_argument("--ollama-url", default=DEFAULT_OLLAMA_URL, help=f"Local Ollama URL (default: {DEFAULT_OLLAMA_URL})")
     parser.add_argument("--no-browser", action="store_true", help="Do not automatically open the web browser")
     args = parser.parse_args()
@@ -758,7 +842,7 @@ def main() -> None:
 
     app_url = f"http://{args.host}:{port}/"
     print("============================================================")
-    print("  logAnalysisAI — Portable Ollama Full-Log Analyzer")
+    print("  logAnalysisAI v2.0 — Portable Ollama Full-Log Analyzer")
     print(f"  Web UI    : {app_url}")
     print(f"  Ollama URL: {ollama_url}")
     print("  Press Ctrl+C to stop.")

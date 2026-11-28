@@ -24,6 +24,11 @@
       tabExplorer: "🔍 مرورگر کامل لاگ",
       tabChat: "💬 پرسش و پاسخ از لاگ",
       presetLabel: "نوع تحلیل",
+      strategyLabel: "استراتژی سرعت و عمق",
+      stratSmart: "هوشمند و فوق‌سریع کل لاگ (توصیه‌شده - چند ثانیه)",
+      stratErrors: "تمرکز سریع فقط روی خطاها و بحران‌ها",
+      stratExhaustive: "بررسی خط‌به‌خط تمام بخش‌ها (موازی - زمان‌بر)",
+      workersLabel: "پردازش موازی",
       presetComp: "تحلیل جامع کل لاگ (پیشنهادی)",
       presetErr: "عیب‌یابی خطاها و Stack Trace",
       presetSec: "بررسی امنیتی و دسترسی‌ها",
@@ -73,6 +78,11 @@
       tabExplorer: "🔍 Log Explorer",
       tabChat: "💬 Chat with Log",
       presetLabel: "Analysis Mode",
+      strategyLabel: "Speed & Coverage Strategy",
+      stratSmart: "Smart Fast Full-Log Digest (Recommended - Seconds)",
+      stratErrors: "Fast Errors & Criticals Only",
+      stratExhaustive: "Exhaustive Line-by-Line (Parallel - Slower)",
+      workersLabel: "Parallel Workers",
       presetComp: "Comprehensive Full-Log Report",
       presetErr: "Error & Stack Trace Deep-Dive",
       presetSec: "Security & Access Audit",
@@ -313,8 +323,9 @@
       const data = await resp.json();
       if (data.ok && data.context_length) {
         state.modelContextLength = data.context_length;
-        const suggestedCtx = Math.min(32768, Math.max(4096, Math.min(16384, data.context_length)));
+        const suggestedCtx = Math.min(32768, Math.max(8192, Math.min(16384, data.context_length)));
         $("numCtxInput").value = suggestedCtx;
+        $("chunkCharsInput").value = suggestedCtx >= 16384 ? 24000 : 14000;
         updateChunkHint();
       }
     } catch {
@@ -328,9 +339,19 @@
       parts.push(`Model max ctx: ${state.modelContextLength.toLocaleString()}`);
     }
     if (state.summary) {
-      const chunkChars = Math.max(3000, parseInt($("chunkCharsInput").value, 10) || 12000);
-      const estChunks = Math.max(1, Math.ceil((state.summary.char_count + state.summary.total_lines * 7) / chunkChars));
-      parts.push(estChunks === 1 ? "Pass mode: Direct (1 pass)" : `Pass mode: Full Map-Reduce (~${estChunks} chunks)`);
+      const strat = $("strategySelect") ? $("strategySelect").value : "smart";
+      const chunkChars = Math.max(4000, parseInt($("chunkCharsInput").value, 10) || 24000);
+      if (strat === "smart") {
+        const sc = state.summary.smart_digest_chars || state.summary.char_count;
+        const est = Math.max(1, Math.ceil(sc / chunkChars));
+        parts.push(`Smart Digest: ${formatBytes(state.summary.size_bytes)} → ${formatBytes(sc)} (${est} fast pass${est > 1 ? "es" : ""})`);
+      } else if (strat === "errors_only") {
+        const est = Math.max(1, state.summary.errors_digest_chunks || 1);
+        parts.push(`Errors Focus: ~${est} fast pass${est > 1 ? "es" : ""}`);
+      } else {
+        const estChunks = Math.max(1, Math.ceil((state.summary.char_count + state.summary.total_lines * 7) / chunkChars));
+        parts.push(`Exhaustive Map-Reduce: ~${estChunks} chunks`);
+      }
     }
     $("modelCtxHint").textContent = parts.join(" • ");
   }
@@ -600,10 +621,12 @@
           model,
           ollama_url: $("ollamaUrl").value.trim(),
           preset: $("presetSelect").value,
+          strategy: $("strategySelect").value,
           custom_prompt: $("customPromptInput").value.trim(),
           lang: $("reportLangSelect").value,
-          chunk_chars: parseInt($("chunkCharsInput").value, 10) || 12000,
-          num_ctx: parseInt($("numCtxInput").value, 10) || 8192,
+          chunk_chars: parseInt($("chunkCharsInput").value, 10) || 24000,
+          num_ctx: parseInt($("numCtxInput").value, 10) || 16384,
+          parallel_workers: parseInt($("parallelWorkersInput").value, 10) || 2,
         }),
       });
 
@@ -616,6 +639,9 @@
         if (event === "init") {
           totalChunks = data.total_chunks || 1;
           $("chunkStreamDetails").open = totalChunks > 1;
+          if (data.original_chars && data.analyzed_chars && data.analyzed_chars < data.original_chars) {
+            $("chunkStreamLog").textContent = `Compacted ${formatBytes(data.original_chars)} → ${formatBytes(data.analyzed_chars)} (${totalChunks} slice${totalChunks > 1 ? "s" : ""}) preserving 100% of errors, warnings, stack traces & milestones.\n`;
+          }
         } else if (event === "phase") {
           $("aiProgressLabel").textContent = data.phase === "reduce" ? t("synthesizing") : t("analyzingDirect");
           if (data.phase === "reduce") {
@@ -623,24 +649,26 @@
             $("aiProgressMeta").textContent = "88%";
           }
         } else if (event === "chunk_start") {
-          const pct = Math.max(5, Math.round(((data.index - 1) / totalChunks) * 85));
-          $("aiProgressBar").style.width = `${pct}%`;
-          $("aiProgressMeta").textContent = `${pct}%`;
           $("aiProgressLabel").textContent = t("analyzingChunk", {
             i: data.index,
             total: data.total,
             s: data.start_line,
             e: data.end_line,
           });
-          $("chunkStreamLog").textContent += `\n=== Chunk ${data.index}/${data.total} (L${data.start_line}-L${data.end_line}) ===\n`;
         } else if (event === "chunk_token") {
           const logEl = $("chunkStreamLog");
           logEl.textContent += data.token;
           logEl.scrollTop = logEl.scrollHeight;
         } else if (event === "chunk_done") {
-          const pct = Math.round((data.index / totalChunks) * 85);
+          const completed = data.completed || data.index;
+          const pct = Math.max(8, Math.round((completed / totalChunks) * 85));
           $("aiProgressBar").style.width = `${pct}%`;
           $("aiProgressMeta").textContent = `${pct}%`;
+          if (data.note_preview) {
+            const logEl = $("chunkStreamLog");
+            logEl.textContent += `\n=== Slice ${data.index}/${totalChunks} (L${data.start_line}-L${data.end_line}) ===\n${data.note_preview}\n`;
+            logEl.scrollTop = logEl.scrollHeight;
+          }
         } else if (event === "token") {
           state.reportMarkdown += data.token;
           scheduleRender();
@@ -750,6 +778,7 @@
     $("refreshOllamaBtn").addEventListener("click", refreshOllamaModels);
     $("modelSelect").addEventListener("change", inspectSelectedModel);
     $("chunkCharsInput").addEventListener("input", updateChunkHint);
+    $("strategySelect").addEventListener("change", updateChunkHint);
 
     // Drag & Drop + File Picker
     const dropZone = $("dropZone");

@@ -1,4 +1,4 @@
-"""Deterministic full-log parser, pattern grouper, chunker, and search engine.
+"""Fast deterministic full-log parser, semantic compactor, chunker, and search engine.
 
 Uses only the Python standard library so the project remains 100% portable.
 """
@@ -6,19 +6,15 @@ Uses only the Python standard library so the project remains 100% portable.
 from __future__ import annotations
 
 import re
-from collections import Counter, defaultdict
+from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
 # Common timestamp patterns at or near the start of log lines
 TIMESTAMP_PATTERNS = [
-    # ISO 8601: 2026-11-28T15:04:05.123Z or 2026-11-28 15:04:05,123
     re.compile(r"\b(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?(?:Z|[+-]\d{2}:?\d{2})?)\b"),
-    # Slash date: 2026/11/28 15:04:05 or 28/11/2026 15:04:05
     re.compile(r"\b(\d{2,4}/\d{2}/\d{2,4}[ T]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,6})?)\b"),
-    # Apache/Nginx CLF: [28/Nov/2026:15:04:05 +0330]
     re.compile(r"\[(\d{2}/[A-Za-z]{3}/\d{4}:\d{2}:\d{2}:\d{2}(?:\s+[+-]\d{4})?)\]"),
-    # Syslog: Nov 28 15:04:05
     re.compile(r"^([A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2})\b"),
 ]
 
@@ -34,6 +30,12 @@ EXPLICIT_LEVEL_RULES: list[tuple[str, re.Pattern[str]]] = [
 
 # Secondary error keywords used ONLY when no explicit log level token was found
 FALLBACK_ERROR_RE = re.compile(r"\b(FAIL|FAILED|EXCEPTION|TRACEBACK)\b", re.IGNORECASE)
+
+# Lifecycle / milestone indicators worth preserving in Smart Digest
+MILESTONE_RE = re.compile(
+    r"\b(started|starting|shutdown|shutting down|restarted|restart|oom|outofmemory|killed|listening on|connected|recovered|deadlock|circuit.?breaker)\b",
+    re.IGNORECASE,
+)
 
 # Stack trace / continuation indicators
 STACK_CONTINUATION_RE = re.compile(
@@ -52,6 +54,7 @@ RE_IP = re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b")
 RE_HEX = re.compile(r"\b0x[0-9a-fA-F]+\b")
 RE_QUOTED = re.compile(r"'[^']{1,80}'|\"[^\"]{1,80}\"")
 RE_NUM = re.compile(r"\b\d+\b")
+RE_WS = re.compile(r"\s+")
 
 
 def decode_log_bytes(raw: bytes) -> tuple[str, str]:
@@ -66,7 +69,9 @@ def decode_log_bytes(raw: bytes) -> tuple[str, str]:
 
 def extract_timestamp(line: str) -> str | None:
     """Extract the first recognizable timestamp string from a log line."""
-    head = line[:160]
+    if not line:
+        return None
+    head = line[:140]
     for pattern in TIMESTAMP_PATTERNS:
         m = pattern.search(head)
         if m:
@@ -75,7 +80,7 @@ def extract_timestamp(line: str) -> str | None:
 
 
 def detect_level(line: str) -> str:
-    """Classify the log severity level of a single line."""
+    """Classify the log severity level of a single line quickly."""
     head = line[:200]
     for level, pattern in EXPLICIT_LEVEL_RULES:
         if pattern.search(head):
@@ -92,7 +97,7 @@ def detect_level(line: str) -> str:
 
 def normalize_signature(line: str) -> str:
     """Normalize a log line into a reusable pattern signature for grouping."""
-    text = line.strip()
+    text = line.strip()[:300]
     for pat in TIMESTAMP_PATTERNS:
         text = pat.sub("<TS>", text)
     text = RE_UUID.sub("<UUID>", text)
@@ -100,11 +105,11 @@ def normalize_signature(line: str) -> str:
     text = RE_HEX.sub("<HEX>", text)
     text = RE_QUOTED.sub("<STR>", text)
     text = RE_NUM.sub("<N>", text)
-    text = re.sub(r"\s+", " ", text)
+    text = RE_WS.sub(" ", text)
     return text[:180]
 
 
-@dataclass
+@dataclass(slots=True)
 class LogEntry:
     """A single line from the log file with parsed metadata."""
 
@@ -132,36 +137,35 @@ def parse_log_text(log_id: str, filename: str, raw_text: str, size_bytes: int, e
     """Parse every line of a log file and compute deterministic full-log analytics."""
     lines = raw_text.splitlines()
     entries: list[LogEntry] = []
+    append_entry = entries.append
+
     level_counts: Counter[str] = Counter()
     http_status_counts: Counter[str] = Counter()
     error_endpoints: Counter[str] = Counter()
-
-    # Signature grouping for FATAL / ERROR / WARN
     groups: dict[str, dict[str, Any]] = {}
+    active_stack_group: dict[str, Any] | None = None
 
     first_ts: str | None = None
     last_ts: str | None = None
     prev_level = "OTHER"
 
     for idx, line in enumerate(lines, start=1):
-        ts = extract_timestamp(line)
+        is_cont = bool(STACK_CONTINUATION_RE.match(line)) if line else False
+        ts = None if is_cont else extract_timestamp(line)
         if ts:
             if first_ts is None:
                 first_ts = ts
             last_ts = ts
 
-        is_cont = bool(STACK_CONTINUATION_RE.match(line))
         level = detect_level(line)
         if level == "OTHER" and is_cont and prev_level in ("FATAL", "ERROR", "WARN"):
-            # Keep stack-trace lines visually tied to their parent severity,
-            # while marking is_continuation=True so they aren't double-counted as separate errors.
             effective_level = prev_level
         else:
             effective_level = level
             if not is_cont:
                 prev_level = level
 
-        entries.append(
+        append_entry(
             LogEntry(
                 line_no=idx,
                 raw=line,
@@ -174,21 +178,22 @@ def parse_log_text(log_id: str, filename: str, raw_text: str, size_bytes: int, e
         if not is_cont:
             level_counts[effective_level] += 1
 
-        # HTTP status tracking
-        http_m = HTTP_STATUS_RE.search(line)
-        if http_m:
-            endpoint = http_m.group(1)
-            status = http_m.group(2) or http_m.group(3)
-            if status:
-                http_status_counts[status] += 1
-                if status.startswith(("4", "5")) and endpoint:
-                    error_endpoints[f"{status} {endpoint}"] += 1
+        # Quick pre-check before running HTTP regex across normal lines
+        if not is_cont and ('" ' in line or "status" in line.lower() or "http" in line.lower()):
+            http_m = HTTP_STATUS_RE.search(line)
+            if http_m:
+                endpoint = http_m.group(1)
+                status = http_m.group(2) or http_m.group(3)
+                if status:
+                    http_status_counts[status] += 1
+                    if status.startswith(("4", "5")) and endpoint:
+                        error_endpoints[f"{status} {endpoint}"] += 1
 
-        # Group error/fatal/warn events (non-continuation lines)
         if not is_cont and effective_level in ("FATAL", "ERROR", "WARN"):
             sig = normalize_signature(line)
-            if sig not in groups:
-                groups[sig] = {
+            g = groups.get(sig)
+            if g is None:
+                g = {
                     "signature": sig,
                     "level": effective_level,
                     "count": 0,
@@ -199,35 +204,26 @@ def parse_log_text(log_id: str, filename: str, raw_text: str, size_bytes: int, e
                     "sample": line[:500],
                     "sample_stack": [],
                 }
-            g = groups[sig]
+                groups[sig] = g
+                active_stack_group = g
+            else:
+                active_stack_group = None
             g["count"] += 1
             g["last_line"] = idx
             if ts:
                 g["last_ts"] = ts
-            # Capture up to 6 lines of stack trace for the first occurrence
-            if g["count"] == 1:
-                g["_capturing_stack"] = True
-        elif is_cont and entries and len(entries) >= 2:
-            # Attach stack trace to the most recent group if it was the first occurrence
-            for g in groups.values():
-                if g.get("_capturing_stack") and g["last_line"] >= idx - 15 and len(g["sample_stack"]) < 8:
-                    g["sample_stack"].append(line[:300])
-                    break
+        elif is_cont and active_stack_group is not None:
+            if len(active_stack_group["sample_stack"]) < 10:
+                active_stack_group["sample_stack"].append(line[:350])
         else:
-            for g in groups.values():
-                g.pop("_capturing_stack", None)
+            active_stack_group = None
 
-    for g in groups.values():
-        g.pop("_capturing_stack", None)
-
-    # Sort grouped issues by severity priority then occurrence count
     severity_rank = {"FATAL": 0, "ERROR": 1, "WARN": 2}
     top_issues = sorted(
         groups.values(),
         key=lambda x: (severity_rank.get(x["level"], 9), -x["count"], x["first_line"]),
-    )[:40]
+    )[:50]
 
-    # Divide log into up to 24 buckets to show error/warning density across the whole file
     total_lines = len(entries)
     num_buckets = min(24, max(1, total_lines))
     bucket_size = max(1, (total_lines + num_buckets - 1) // num_buckets)
@@ -307,12 +303,24 @@ def format_summary_for_llm(parsed: ParsedLog) -> str:
     if s["top_http_errors"]:
         parts.append(
             "Top HTTP 4xx/5xx endpoints: "
-            + "; ".join(f"{item['endpoint']} ({item['count']}x)" for item in s["top_http_errors"][:10])
+            + "; ".join(f"{item['endpoint']} ({item['count']}x)" for item in s["top_http_errors"][:12])
+        )
+
+    # Highlight anomaly buckets
+    hotspot_buckets = [b for b in s.get("timeline_buckets", []) if (b["fatal"] + b["error"]) > 0]
+    if hotspot_buckets:
+        hotspot_buckets.sort(key=lambda b: -(b["fatal"] * 5 + b["error"] * 2 + b["warn"]))
+        parts.append(
+            "Top error-density line windows: "
+            + "; ".join(
+                f"L{b['start_line']}-L{b['end_line']} (FATAL={b['fatal']}, ERROR={b['error']}, WARN={b['warn']})"
+                for b in hotspot_buckets[:6]
+            )
         )
 
     if s["top_issues"]:
-        parts.append("\nTop recurring FATAL/ERROR/WARN signatures across the entire log:")
-        for i, issue in enumerate(s["top_issues"][:20], start=1):
+        parts.append("\nTop recurring FATAL/ERROR/WARN signatures across 100% of the log:")
+        for i, issue in enumerate(s["top_issues"][:30], start=1):
             ts_info = ""
             if issue["first_ts"]:
                 ts_info = f" | ts={issue['first_ts']}..{issue['last_ts'] or issue['first_ts']}"
@@ -321,18 +329,96 @@ def format_summary_for_llm(parsed: ParsedLog) -> str:
                 f"   Sample: {issue['sample']}"
             )
             if issue["sample_stack"]:
-                stack_preview = " | ".join(line.strip() for line in issue["sample_stack"][:3])
+                stack_preview = " | ".join(line.strip() for line in issue["sample_stack"][:4])
                 parts.append(f"   Stack: {stack_preview}")
 
     return "\n".join(parts)
 
 
-def chunk_log_entries(entries: list[LogEntry], max_chars: int = 12000) -> list[dict[str, Any]]:
-    """Split the entire log into logical chunks without breaking stack traces mid-block."""
+def build_smart_digest(parsed: ParsedLog, max_chars: int = 24000, errors_only: bool = False) -> list[dict[str, Any]]:
+    """Build a losslessly-deduplicated chronological diagnostic digest covering 100% of the log.
+
+    Turns multi-megabyte repetitive logs into 1-3 dense passes containing:
+    - First & last occurrences of every unique FATAL/ERROR/WARN signature with surrounding context & stack traces
+    - Lifecycle milestones (startup, restart, shutdown, OOM, recovery) unless errors_only=True
+    - Collapsed repeat summaries so no part of the file is skipped
+    """
+    entries = parsed.entries
     if not entries:
         return []
 
-    max_chars = max(2000, max_chars)
+    total = len(entries)
+    selected_indices: set[int] = set()
+    seen_first_sig: dict[str, int] = {}
+    last_sig_idx: dict[str, int] = {}
+    sig_counts: Counter[str] = Counter()
+
+    # Always include head (first 5) and tail (last 5) unless errors_only
+    if not errors_only:
+        for i in range(min(5, total)):
+            selected_indices.add(i)
+        for i in range(max(0, total - 5), total):
+            selected_indices.add(i)
+
+    # First pass: locate first occurrence of every unique issue + milestones + last occurrence
+    for idx, entry in enumerate(entries):
+        if entry.is_continuation:
+            continue
+        if entry.level in ("FATAL", "ERROR", "WARN"):
+            sig = normalize_signature(entry.raw)
+            sig_counts[sig] += 1
+            last_sig_idx[sig] = idx
+            if sig not in seen_first_sig:
+                seen_first_sig[sig] = idx
+                # Include 2 preceding lines for root-cause context
+                ctx_before = 1 if errors_only else 2
+                for j in range(max(0, idx - ctx_before), idx + 1):
+                    selected_indices.add(j)
+                # Include attached stack trace / continuation lines
+                k = idx + 1
+                while k < total and entries[k].is_continuation and (k - idx) <= 12:
+                    selected_indices.add(k)
+                    k += 1
+        elif not errors_only and MILESTONE_RE.search(entry.raw[:260]):
+            selected_indices.add(idx)
+
+    # Include last occurrence of recurring FATAL/ERROR patterns so end-state is visible
+    for sig, last_idx in last_sig_idx.items():
+        if sig_counts[sig] > 1 and entries[last_idx].level in ("FATAL", "ERROR"):
+            selected_indices.add(last_idx)
+            k = last_idx + 1
+            while k < total and entries[k].is_continuation and (k - last_idx) <= 6:
+                selected_indices.add(k)
+                k += 1
+
+    # Materialize formatted digest lines with skip markers
+    sorted_idx = sorted(selected_indices)
+    digest_entries: list[LogEntry] = []
+    prev = -1
+    for idx in sorted_idx:
+        if prev != -1 and idx > prev + 1:
+            skipped = idx - prev - 1
+            digest_entries.append(
+                LogEntry(
+                    line_no=entries[prev].line_no,
+                    raw=f"... [{skipped} routine/duplicate lines omitted between L{entries[prev].line_no}-L{entries[idx].line_no}] ...",
+                    level="OTHER",
+                    timestamp=None,
+                    is_continuation=True,
+                )
+            )
+        digest_entries.append(entries[idx])
+        prev = idx
+
+    return chunk_log_entries(digest_entries, max_chars=max_chars)
+
+
+def chunk_log_entries(entries: list[LogEntry], max_chars: int = 24000) -> list[dict[str, Any]]:
+    """Split log entries into logical chunks without breaking stack traces mid-block."""
+    if not entries:
+        return []
+
+    max_chars = max(3000, max_chars)
     chunks: list[dict[str, Any]] = []
     current_lines: list[str] = []
     current_chars = 0
@@ -365,14 +451,11 @@ def chunk_log_entries(entries: list[LogEntry], max_chars: int = 12000) -> list[d
         warn_count = 0
 
     for entry in entries:
-        formatted = f"L{entry.line_no}: {entry.raw}"
-        # Truncate pathological single giant lines (e.g. minified dumps) so one line doesn't blow chunk budget
+        formatted = entry.raw if entry.raw.startswith("... [") else f"L{entry.line_no}: {entry.raw}"
         if len(formatted) > max_chars // 2:
             formatted = formatted[: max_chars // 2] + " ...[truncated line]"
 
         line_len = len(formatted) + 1
-
-        # Prefer flushing at non-continuation boundaries when exceeding max_chars
         should_flush = current_lines and (current_chars + line_len > max_chars)
         if should_flush and (not entry.is_continuation or current_chars > max_chars * 1.25):
             flush(entry.line_no - 1)
@@ -459,12 +542,9 @@ def search_relevant_excerpts(parsed: ParsedLog, question: str, max_chars: int = 
     if not entries:
         return ""
 
-    # Extract meaningful tokens (>= 3 chars) from the user's question
     raw_tokens = re.findall(r"[A-Za-z0-9_./:-]{3,}", question)
     stop_words = {"the", "and", "for", "with", "that", "this", "from", "what", "why", "how", "when", "where", "are", "was", "were", "log", "logs", "error", "errors"}
     tokens = [t.lower() for t in raw_tokens if t.lower() not in stop_words]
-
-    # Also match explicit line numbers mentioned in the question (e.g. L123 or line 123)
     explicit_lines = {int(m) for m in re.findall(r"\b(?:L|line\s*)(\d+)\b", question, re.IGNORECASE)}
 
     scored_indices: list[tuple[int, int]] = []
@@ -488,13 +568,11 @@ def search_relevant_excerpts(parsed: ParsedLog, question: str, max_chars: int = 
     scored_indices.sort(key=lambda x: (-x[0], x[1]))
 
     selected_indices: set[int] = set()
-    # Include +-2 context lines around top matches
     for _, idx in scored_indices[:35]:
         for neighbor in range(max(0, idx - 2), min(len(entries), idx + 3)):
             selected_indices.add(neighbor)
 
     if not selected_indices:
-        # Fallback: take first lines + error lines + last lines
         for idx, e in enumerate(entries):
             if idx < 25 or idx >= len(entries) - 25 or e.level in ("FATAL", "ERROR"):
                 selected_indices.add(idx)

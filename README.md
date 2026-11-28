@@ -53,7 +53,7 @@ python app.py --port 8765 --ollama-url http://127.0.0.1:11434
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--host` | `127.0.0.1` | Local HTTP bind address |
-| `--port` | `8765` | Preferred port (auto-selects a free port if busy) |
+| `--port` | `8000` | Preferred port (auto-selects a free port if busy) |
 | `--ollama-url` | `http://127.0.0.1:11434` | Local Ollama endpoint (also respects `OLLAMA_HOST`) |
 | `--no-browser` | `false` | Start the server without auto-opening a browser tab |
 
