@@ -40,6 +40,11 @@
           <span id="ollamaStatusText">Connecting...</span>
         </div>
 
+        <div id="gpuStatus" class="status-pill hidden" dir="ltr">
+          <span class="dot"></span>
+          <span id="gpuStatusText">GPU: -</span>
+        </div>
+
         <button id="langToggleBtn" class="btn btn-ghost" type="button" dir="ltr">EN / فا</button>
       </div>
     </header>
@@ -66,6 +71,16 @@
           <button id="analyzePastedBtn" class="btn btn-primary" type="button" data-i18n="loadPastedBtn">پردازش متن لاگ</button>
         </div>
         <textarea id="pasteTextarea" rows="7" dir="ltr" placeholder="Paste raw log lines here..."></textarea>
+      </div>
+
+      <div id="uploadProgressWrap" class="progress-wrap hidden" style="margin-top: 12px; margin-bottom: 0;">
+        <div class="progress-head">
+          <span id="uploadProgressLabel">Uploading...</span>
+          <span id="uploadProgressMeta" dir="ltr">0%</span>
+        </div>
+        <div class="progress-track">
+          <div id="uploadProgressBar" class="progress-fill" style="width: 0%"></div>
+        </div>
       </div>
 
       <div id="fileBanner" class="file-banner hidden">
@@ -169,18 +184,29 @@
 
               <div class="field-group">
                 <label for="chunkCharsInput" data-i18n="chunkSizeLabel">حجم هر بخش (کاراکتر)</label>
-                <input id="chunkCharsInput" type="number" min="4000" max="80000" step="2000" value="24000" dir="ltr" />
+                <input id="chunkCharsInput" type="number" min="4000" max="80000" step="2000" value="16000" dir="ltr" />
               </div>
 
               <div class="field-group">
                 <label for="numCtxInput" data-i18n="numCtxLabel">پنجره کانتکست (num_ctx)</label>
-                <input id="numCtxInput" type="number" min="2048" max="131072" step="1024" value="16384" dir="ltr" />
+                <input id="numCtxInput" type="number" min="2048" max="131072" step="1024" value="8192" dir="ltr" />
               </div>
 
               <div class="field-group">
                 <label for="parallelWorkersInput" data-i18n="workersLabel">پردازش موازی</label>
-                <input id="parallelWorkersInput" type="number" min="1" max="4" step="1" value="2" dir="ltr" />
+                <input id="parallelWorkersInput" type="number" min="1" max="4" step="1" value="1" dir="ltr" />
               </div>
+            </div>
+
+            <div class="action-row" style="gap: 16px;">
+              <label class="checkbox-label">
+                <input id="fastModeToggle" type="checkbox" checked />
+                <span data-i18n="fastModeLabel">حالت سریع (غیرفعال‌سازی Thinking پنهان — ۵ تا ۲۰ برابر سریع‌تر)</span>
+              </label>
+              <label class="checkbox-label">
+                <input id="useGpuToggle" type="checkbox" checked />
+                <span data-i18n="useGpuLabel">حداکثر استفاده از GPU (num_gpu)</span>
+              </label>
             </div>
 
             <div id="customPromptWrap" class="custom-prompt-wrap hidden">

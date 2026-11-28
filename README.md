@@ -47,7 +47,7 @@ python app.py
 ## CLI Options / گزینه‌های خط فرمان
 
 ```bash
-python app.py --port 8765 --ollama-url http://127.0.0.1:11434
+python app.py --port 8000 --ollama-url http://127.0.0.1:11434
 ```
 
 | Flag | Default | Description |

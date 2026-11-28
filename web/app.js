@@ -37,6 +37,8 @@
       reportLangLabel: "زبان گزارش",
       chunkSizeLabel: "حجم هر بخش (کاراکتر)",
       numCtxLabel: "پنجره کانتکست (num_ctx)",
+      fastModeLabel: "حالت سریع (غیرفعال‌سازی Thinking پنهان — ۵ تا ۲۰ برابر سریع‌تر)",
+      useGpuLabel: "حداکثر استفاده از GPU (num_gpu)",
       startAiBtn: "شروع تحلیل کامل با Ollama",
       stopAiBtn: "توقف تحلیل",
       copyReportBtn: "کپی گزارش",
@@ -91,6 +93,8 @@
       reportLangLabel: "Report Language",
       chunkSizeLabel: "Chunk Size (chars)",
       numCtxLabel: "Context Window (num_ctx)",
+      fastModeLabel: "Fast Mode (disable hidden thinking — 5x–20x faster)",
+      useGpuLabel: "Maximize GPU Offload (num_gpu)",
       startAiBtn: "Analyze Entire Log with Ollama",
       stopAiBtn: "Stop",
       copyReportBtn: "Copy Report",
@@ -248,7 +252,8 @@
   function formatBytes(bytes) {
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-    return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
   }
 
   function setOllamaStatus(ok, text) {
@@ -256,6 +261,44 @@
     pill.classList.remove("status-checking", "status-ok", "status-err");
     pill.classList.add(ok ? "status-ok" : "status-err");
     $("ollamaStatusText").textContent = text;
+  }
+
+  function updateGpuBadge(psModels) {
+    const pill = $("gpuStatus");
+    const txt = $("gpuStatusText");
+    if (!pill || !txt) return;
+    if (!psModels || !psModels.length) {
+      pill.classList.add("hidden");
+      return;
+    }
+    const selected = $("modelSelect") ? $("modelSelect").value : "";
+    const active = psModels.find((m) => m.name === selected) || psModels[0];
+    const pct = typeof active.gpu_percent === "number" ? active.gpu_percent : 0;
+    const vramGb = active.size_vram ? (active.size_vram / 1e9).toFixed(1) : "0";
+    pill.classList.remove("hidden", "status-checking", "status-ok", "status-err");
+    if (pct >= 90) {
+      pill.classList.add("status-ok");
+      txt.textContent = `${pct}% GPU (${vramGb} GB)`;
+    } else if (pct > 0) {
+      pill.classList.add("status-checking");
+      txt.textContent = `${pct}% GPU / ${100 - pct}% CPU`;
+    } else {
+      pill.classList.add("status-err");
+      txt.textContent = "CPU Only";
+    }
+  }
+
+  async function refreshGpuStatus() {
+    const url = $("ollamaUrl").value.trim() || "http://127.0.0.1:11434";
+    try {
+      const resp = await fetch(`/api/ollama/ps?url=${encodeURIComponent(url)}`);
+      const data = await resp.json();
+      if (resp.ok && data.ok) {
+        updateGpuBadge(data.models || []);
+      }
+    } catch {
+      // Non-fatal
+    }
   }
 
   async function refreshOllamaModels() {
@@ -301,6 +344,7 @@
       }
 
       setOllamaStatus(true, `${t("connected")} (${models.length})`);
+      updateGpuBadge(data.ps || []);
       await inspectSelectedModel();
     } catch (err) {
       select.innerHTML = `<option value="">--</option>`;
@@ -323,9 +367,9 @@
       const data = await resp.json();
       if (data.ok && data.context_length) {
         state.modelContextLength = data.context_length;
-        const suggestedCtx = Math.min(32768, Math.max(8192, Math.min(16384, data.context_length)));
+        const suggestedCtx = Math.min(8192, Math.max(4096, data.context_length));
         $("numCtxInput").value = suggestedCtx;
-        $("chunkCharsInput").value = suggestedCtx >= 16384 ? 24000 : 14000;
+        $("chunkCharsInput").value = suggestedCtx >= 8192 ? 16000 : 10000;
         updateChunkHint();
       }
     } catch {
@@ -356,38 +400,130 @@
     $("modelCtxHint").textContent = parts.join(" • ");
   }
 
+  function setUploadProgress(visible, label = "", percent = 0, meta = "") {
+    const wrap = $("uploadProgressWrap");
+    if (!wrap) return;
+    if (!visible) {
+      wrap.classList.add("hidden");
+      return;
+    }
+    wrap.classList.remove("hidden");
+    $("uploadProgressLabel").textContent = label;
+    $("uploadProgressBar").style.width = `${Math.max(0, Math.min(100, percent))}%`;
+    $("uploadProgressMeta").textContent = meta || `${percent}%`;
+  }
+
   async function uploadLogPayload(filename, contentOrFile) {
-    let resp;
-    if (contentOrFile instanceof File) {
-      resp = await fetch("/api/log/analyze-static", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/octet-stream",
-          "X-Filename": encodeURIComponent(filename),
-        },
-        body: contentOrFile,
-      });
+    let summary = null;
+
+    if (contentOrFile instanceof File && contentOrFile.size > 4 * 1024 * 1024) {
+      // Chunked streaming upload + SSE parse progress for large multi-hundred-MB / 1GB+ files
+      const totalBytes = contentOrFile.size;
+      const chunkBytes = 8 * 1024 * 1024;
+      setUploadProgress(true, `${filename} — ${formatBytes(totalBytes)}`, 1, "0%");
+
+      try {
+        const initResp = await fetch("/api/log/upload/init", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ filename, size_bytes: totalBytes }),
+        });
+        const initData = await initResp.json();
+        if (!initResp.ok || !initData.ok) {
+          throw new Error(initData.error || "Failed to initialize upload");
+        }
+        const uploadId = initData.upload_id;
+
+        let offset = 0;
+        while (offset < totalBytes) {
+          const end = Math.min(totalBytes, offset + chunkBytes);
+          const slice = contentOrFile.slice(offset, end);
+          const chunkResp = await fetch(`/api/log/upload/chunk?upload_id=${encodeURIComponent(uploadId)}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/octet-stream" },
+            body: slice,
+          });
+          const chunkData = await chunkResp.json().catch(() => ({}));
+          if (!chunkResp.ok || !chunkData.ok) {
+            throw new Error(chunkData.error || `Upload chunk failed (HTTP ${chunkResp.status})`);
+          }
+          offset = end;
+          const upPct = Math.round((offset / totalBytes) * 50);
+          setUploadProgress(
+            true,
+            `Uploading ${filename}...`,
+            upPct,
+            `${Math.round((offset / totalBytes) * 100)}% (${formatBytes(offset)} / ${formatBytes(totalBytes)})`
+          );
+        }
+
+        setUploadProgress(true, `Parsing ${filename}...`, 52, "0%");
+        const finResp = await fetch("/api/log/upload/finish", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ upload_id: uploadId }),
+        });
+        if (!finResp.ok) {
+          const errData = await finResp.json().catch(() => ({}));
+          throw new Error(errData.error || `HTTP ${finResp.status}`);
+        }
+
+        await readSseStream(finResp, (event, data) => {
+          if (event === "progress") {
+            const p = data.percent || 0;
+            setUploadProgress(
+              true,
+              `Parsing ${filename}...`,
+              50 + Math.round(p * 0.5),
+              `${p}% (${formatBytes(data.bytes_read || 0)} / ${formatBytes(totalBytes)})`
+            );
+          } else if (event === "done") {
+            summary = data.summary;
+          } else if (event === "error") {
+            throw new Error(data.error || "Failed to parse log");
+          }
+        });
+      } finally {
+        setUploadProgress(false);
+      }
+
+      if (!summary) {
+        throw new Error("Parsing did not return a log summary");
+      }
     } else {
-      resp = await fetch("/api/log/analyze-static", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ filename, content: contentOrFile }),
-      });
+      let resp;
+      if (contentOrFile instanceof File) {
+        resp = await fetch("/api/log/analyze-static", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "X-Filename": encodeURIComponent(filename),
+          },
+          body: contentOrFile,
+        });
+      } else {
+        resp = await fetch("/api/log/analyze-static", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ filename, content: contentOrFile }),
+        });
+      }
+
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.error || "Failed to parse log");
+      }
+      summary = data.summary;
     }
 
-    const data = await resp.json();
-    if (!resp.ok || !data.ok) {
-      throw new Error(data.error || "Failed to parse log");
-    }
-
-    state.logId = data.summary.log_id;
-    state.summary = data.summary;
+    state.logId = summary.log_id;
+    state.summary = summary;
     state.reportMarkdown = "";
     state.chatHistory = [];
     state.explorerOffset = 0;
     state.highlightLine = null;
 
-    renderOverview(data.summary);
+    renderOverview(summary);
     resetAiAndChatPanels();
     await loadExplorerLines();
   }
@@ -624,9 +760,11 @@
           strategy: $("strategySelect").value,
           custom_prompt: $("customPromptInput").value.trim(),
           lang: $("reportLangSelect").value,
-          chunk_chars: parseInt($("chunkCharsInput").value, 10) || 24000,
-          num_ctx: parseInt($("numCtxInput").value, 10) || 16384,
-          parallel_workers: parseInt($("parallelWorkersInput").value, 10) || 2,
+          chunk_chars: parseInt($("chunkCharsInput").value, 10) || 16000,
+          num_ctx: parseInt($("numCtxInput").value, 10) || 8192,
+          parallel_workers: parseInt($("parallelWorkersInput").value, 10) || 1,
+          think: $("fastModeToggle") ? !$("fastModeToggle").checked : false,
+          use_gpu: $("useGpuToggle") ? $("useGpuToggle").checked : true,
         }),
       });
 
@@ -675,7 +813,12 @@
         } else if (event === "done") {
           $("aiProgressBar").style.width = "100%";
           $("aiProgressMeta").textContent = "100%";
-          $("aiProgressLabel").textContent = t("doneIn", { sec: data.elapsed_sec });
+          const extras = [];
+          if (data.tok_per_sec) extras.push(`${data.tok_per_sec} tok/s`);
+          if (typeof data.gpu_percent === "number") extras.push(`${data.gpu_percent}% GPU`);
+          const suffix = extras.length ? ` (${extras.join(" • ")})` : "";
+          $("aiProgressLabel").textContent = t("doneIn", { sec: data.elapsed_sec }) + suffix;
+          if (data.ps) updateGpuBadge(data.ps);
           $("aiReportContainer").innerHTML = renderMarkdownSafe(state.reportMarkdown);
           $("copyReportBtn").disabled = !state.reportMarkdown;
           $("downloadMdBtn").disabled = !state.reportMarkdown;
@@ -741,6 +884,8 @@
           history: state.chatHistory,
           lang: $("reportLangSelect").value,
           num_ctx: parseInt($("numCtxInput").value, 10) || 8192,
+          think: $("fastModeToggle") ? !$("fastModeToggle").checked : false,
+          use_gpu: $("useGpuToggle") ? $("useGpuToggle").checked : true,
           analysis_context: state.reportMarkdown,
         }),
       });
@@ -762,6 +907,7 @@
 
       state.chatHistory.push({ role: "user", content: question });
       state.chatHistory.push({ role: "assistant", content: answer });
+      refreshGpuStatus();
     } catch (err) {
       assistantBubble.innerHTML = `<span style="color:#fca5a5;">${escapeHtml(err.message)}</span>`;
     } finally {

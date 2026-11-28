@@ -7,12 +7,14 @@ Zero external dependencies — uses only the Python standard library.
 from __future__ import annotations
 
 import argparse
+import atexit
 import concurrent.futures
 import json
 import mimetypes
 import os
 import socket
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -33,8 +35,10 @@ from log_analyzer import (
     build_smart_digest,
     chunk_log_entries,
     decode_log_bytes,
-    filter_entries,
+    filter_parsed_log,
     format_summary_for_llm,
+    iter_exhaustive_chunks,
+    parse_log_file,
     parse_log_text,
     search_relevant_excerpts,
 )
@@ -45,11 +49,16 @@ DEFAULT_OLLAMA_URL = os.environ.get("OLLAMA_HOST", "http://127.0.0.1:11434").rst
 if not DEFAULT_OLLAMA_URL.startswith(("http://", "https://")):
     DEFAULT_OLLAMA_URL = f"http://{DEFAULT_OLLAMA_URL}"
 
-MAX_UPLOAD_BYTES = 250 * 1024 * 1024  # 250 MB safety cap
+MAX_UPLOAD_BYTES = 10 * 1024 * 1024 * 1024  # 10 GB streaming limit
+MAX_JSON_BODY_BYTES = 64 * 1024 * 1024  # 64 MB limit for in-memory JSON/pasted payloads
 MAX_STORED_LOGS = 8
+STREAM_COPY_CHUNK = 1024 * 1024  # 1 MB streaming buffer
 
 LOG_STORE_LOCK = threading.Lock()
 LOG_STORE: OrderedDict[str, ParsedLog] = OrderedDict()
+
+UPLOAD_SESSIONS_LOCK = threading.Lock()
+UPLOAD_SESSIONS: dict[str, dict[str, Any]] = {}
 
 ANALYSIS_PRESETS: dict[str, dict[str, str]] = {
     "comprehensive": {
@@ -104,13 +113,31 @@ ANALYSIS_PRESETS: dict[str, dict[str, str]] = {
 
 
 def store_parsed_log(parsed: ParsedLog) -> None:
-    """Store a parsed log in bounded thread-safe memory."""
+    """Store a parsed log in bounded thread-safe memory, cleaning up evicted temp files."""
+    evicted: list[ParsedLog] = []
     with LOG_STORE_LOCK:
         if parsed.log_id in LOG_STORE:
             LOG_STORE.move_to_end(parsed.log_id)
         LOG_STORE[parsed.log_id] = parsed
         while len(LOG_STORE) > MAX_STORED_LOGS:
-            LOG_STORE.popitem(last=False)
+            _, old = LOG_STORE.popitem(last=False)
+            evicted.append(old)
+    for item in evicted:
+        item.close()
+
+
+def _cleanup_all_temp_files() -> None:
+    with LOG_STORE_LOCK:
+        for item in LOG_STORE.values():
+            item.close()
+        LOG_STORE.clear()
+    with UPLOAD_SESSIONS_LOCK:
+        for sess in UPLOAD_SESSIONS.values():
+            Path(sess["path"]).unlink(missing_ok=True)
+        UPLOAD_SESSIONS.clear()
+
+
+atexit.register(_cleanup_all_temp_files)
 
 
 def get_parsed_log(log_id: str) -> ParsedLog | None:
@@ -148,34 +175,76 @@ def ollama_request_json(base_url: str, path: str, payload: dict[str, Any] | None
         return json.loads(body) if body else {}
 
 
+def fetch_ollama_ps(base_url: str, timeout: int = 5) -> list[dict[str, Any]]:
+    """Return running Ollama models with computed GPU/VRAM offload percentage."""
+    try:
+        data = ollama_request_json(base_url, "/api/ps", timeout=timeout)
+    except Exception:
+        return []
+    models_out: list[dict[str, Any]] = []
+    for item in data.get("models") or []:
+        total_size = int(item.get("size") or 0)
+        vram_size = int(item.get("size_vram") or 0)
+        gpu_pct = round((vram_size / total_size) * 100) if total_size > 0 else 0
+        models_out.append(
+            {
+                "name": item.get("name") or item.get("model") or "",
+                "size": total_size,
+                "size_vram": vram_size,
+                "gpu_percent": gpu_pct,
+                "context_length": item.get("context_length"),
+                "runner": item.get("runner"),
+            }
+        )
+    return models_out
+
+
 def ollama_chat_stream(
     base_url: str,
     model: str,
     messages: list[dict[str, str]],
     options: dict[str, Any] | None = None,
+    think: bool | None = False,
     timeout: int = 300,
     on_token: Any = None,
     abort_event: threading.Event | None = None,
+    stats_out: dict[str, Any] | None = None,
 ) -> str:
-    """Stream a chat completion from Ollama with keep_alive and abort support."""
+    """Stream a chat completion from Ollama with keep_alive, GPU/think options, and abort support."""
     payload: dict[str, Any] = {
         "model": model,
         "messages": messages,
         "stream": True,
         "keep_alive": "10m",
     }
+    if think is not None:
+        payload["think"] = think
     if options:
         payload["options"] = options
 
-    req = urllib.request.Request(
-        f"{base_url}/api/chat",
-        data=json.dumps(payload).encode("utf-8"),
-        headers={"Content-Type": "application/json", "Accept": "application/x-ndjson"},
-        method="POST",
-    )
+    def _open_stream(body_payload: dict[str, Any]) -> Any:
+        req = urllib.request.Request(
+            f"{base_url}/api/chat",
+            data=json.dumps(body_payload).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "application/x-ndjson"},
+            method="POST",
+        )
+        return urllib.request.urlopen(req, timeout=timeout)
+
+    try:
+        resp_ctx = _open_stream(payload)
+    except urllib.error.HTTPError as exc:
+        # Older Ollama builds reject the "think" field with HTTP 400; retry cleanly without it.
+        if exc.code == 400 and "think" in payload:
+            exc.close()
+            fallback_payload = dict(payload)
+            fallback_payload.pop("think", None)
+            resp_ctx = _open_stream(fallback_payload)
+        else:
+            raise
 
     full_parts: list[str] = []
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with resp_ctx as resp:
         for raw_line in resp:
             if abort_event is not None and abort_event.is_set():
                 break
@@ -194,6 +263,13 @@ def ollama_chat_stream(
                 if on_token is not None:
                     on_token(token)
             if chunk.get("done"):
+                if stats_out is not None:
+                    eval_count = int(chunk.get("eval_count") or 0)
+                    eval_ns = int(chunk.get("eval_duration") or 0)
+                    prompt_count = int(chunk.get("prompt_eval_count") or 0)
+                    stats_out["eval_count"] = eval_count
+                    stats_out["prompt_eval_count"] = prompt_count
+                    stats_out["tok_per_sec"] = round(eval_count / (eval_ns / 1e9), 1) if eval_ns > 0 and eval_count > 0 else None
                 break
     return "".join(full_parts)
 
@@ -268,7 +344,7 @@ java.lang.OutOfMemoryError: Java heap space
 class PortableLogHandler(BaseHTTPRequestHandler):
     """HTTP request handler for static UI, log parsing APIs, and Ollama SSE streaming."""
 
-    server_version = "logAnalysisAI/2.0"
+    server_version = "logAnalysisAI/2.1"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -283,7 +359,7 @@ class PortableLogHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _read_body_bytes(self) -> bytes:
+    def _read_body_bytes(self, max_bytes: int = MAX_JSON_BODY_BYTES) -> bytes:
         length_header = self.headers.get("Content-Length")
         if not length_header:
             return b""
@@ -291,9 +367,36 @@ class PortableLogHandler(BaseHTTPRequestHandler):
             length = int(length_header)
         except ValueError:
             raise ValueError("Invalid Content-Length header")
-        if length < 0 or length > MAX_UPLOAD_BYTES:
-            raise ValueError(f"Payload exceeds limit of {MAX_UPLOAD_BYTES // (1024 * 1024)} MB")
+        if length < 0 or length > max_bytes:
+            raise ValueError(f"Payload exceeds limit of {max_bytes // (1024 * 1024)} MB")
         return self.rfile.read(length)
+
+    def _stream_body_to_file(self, dest_path: Path, append: bool = False, max_total_bytes: int = MAX_UPLOAD_BYTES) -> int:
+        length_header = self.headers.get("Content-Length")
+        if not length_header:
+            return 0
+        try:
+            remaining = int(length_header)
+        except ValueError:
+            raise ValueError("Invalid Content-Length header")
+        if remaining < 0 or remaining > max_total_bytes:
+            raise ValueError(f"Upload exceeds limit of {max_total_bytes // (1024 * 1024 * 1024)} GB")
+
+        existing_size = dest_path.stat().st_size if (append and dest_path.exists()) else 0
+        if existing_size + remaining > max_total_bytes:
+            raise ValueError(f"Upload exceeds limit of {max_total_bytes // (1024 * 1024 * 1024)} GB")
+
+        written = 0
+        mode = "ab" if append else "wb"
+        with open(dest_path, mode) as out:
+            while remaining > 0:
+                chunk = self.rfile.read(min(STREAM_COPY_CHUNK, remaining))
+                if not chunk:
+                    raise ValueError("Unexpected end of upload stream")
+                out.write(chunk)
+                written += len(chunk)
+                remaining -= len(chunk)
+        return written
 
     def _read_json_body(self) -> dict[str, Any]:
         raw = self._read_body_bytes()
@@ -330,7 +433,7 @@ class PortableLogHandler(BaseHTTPRequestHandler):
                 HTTPStatus.OK,
                 {
                     "ok": True,
-                    "version": "2.0.0",
+                    "version": "2.1.0",
                     "default_ollama_url": self.server.ollama_url,  # type: ignore[attr-defined]
                     "python_version": sys.version.split()[0],
                 },
@@ -342,12 +445,21 @@ class PortableLogHandler(BaseHTTPRequestHandler):
                 base_url = normalize_ollama_url(query.get("url", [self.server.ollama_url])[0])  # type: ignore[attr-defined]
                 data = ollama_request_json(base_url, "/api/tags", timeout=8)
                 models = data.get("models") or []
-                self._send_json(HTTPStatus.OK, {"ok": True, "url": base_url, "models": models})
+                ps_models = fetch_ollama_ps(base_url, timeout=3)
+                self._send_json(HTTPStatus.OK, {"ok": True, "url": base_url, "models": models, "ps": ps_models})
             except urllib.error.URLError as exc:
                 self._send_json(
                     HTTPStatus.BAD_GATEWAY,
                     {"ok": False, "error": f"Cannot reach Ollama: {exc.reason}"},
                 )
+            except Exception as exc:
+                self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
+            return
+
+        if path == "/api/ollama/ps":
+            try:
+                base_url = normalize_ollama_url(query.get("url", [self.server.ollama_url])[0])  # type: ignore[attr-defined]
+                self._send_json(HTTPStatus.OK, {"ok": True, "models": fetch_ollama_ps(base_url, timeout=5)})
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
             return
@@ -366,7 +478,7 @@ class PortableLogHandler(BaseHTTPRequestHandler):
                 limit = min(500, max(1, int(query.get("limit", ["200"])[0])))
             except ValueError:
                 offset, limit = 0, 200
-            result = filter_entries(parsed_log.entries, level=level, query=q, use_regex=use_regex, offset=offset, limit=limit)
+            result = filter_parsed_log(parsed_log, level=level, query=q, use_regex=use_regex, offset=offset, limit=limit)
             self._send_json(HTTPStatus.OK, result)
             return
 
@@ -407,6 +519,18 @@ class PortableLogHandler(BaseHTTPRequestHandler):
 
         if path == "/api/log/analyze-static":
             self._handle_static_upload()
+            return
+
+        if path == "/api/log/upload/init":
+            self._handle_upload_init()
+            return
+
+        if path == "/api/log/upload/chunk":
+            self._handle_upload_chunk(parsed.query)
+            return
+
+        if path == "/api/log/upload/finish":
+            self._handle_upload_finish()
             return
 
         if path == "/api/log/ai-analyze":
@@ -450,18 +574,127 @@ class PortableLogHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-    def _handle_static_upload(self) -> None:
+    def _finalize_parsed_summary(self, parsed_log: ParsedLog, parse_started_at: float) -> dict[str, Any]:
+        smart_chunks = build_smart_digest(parsed_log, max_chars=24000, errors_only=False)
+        err_chunks = build_smart_digest(parsed_log, max_chars=24000, errors_only=True)
+        parsed_log.summary["parse_ms"] = round((time.time() - parse_started_at) * 1000, 1)
+        parsed_log.summary["smart_digest_chars"] = sum(c["char_count"] for c in smart_chunks)
+        parsed_log.summary["smart_digest_chunks"] = len(smart_chunks)
+        parsed_log.summary["errors_digest_chunks"] = len(err_chunks)
+        return parsed_log.summary
+
+    def _handle_upload_init(self) -> None:
         try:
-            body = self._read_body_bytes()
+            body = self._read_json_body()
+            filename = Path((body.get("filename") or "uploaded.log").strip() or "uploaded.log").name
+            size_bytes = int(body.get("size_bytes") or 0)
+            if size_bytes < 0 or size_bytes > MAX_UPLOAD_BYTES:
+                raise ValueError(f"File exceeds limit of {MAX_UPLOAD_BYTES // (1024 * 1024 * 1024)} GB")
+        except Exception as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            return
+
+        upload_id = uuid.uuid4().hex[:16]
+        fd, tmp_name = tempfile.mkstemp(prefix=f"logai_{upload_id}_", suffix=".log")
+        os.close(fd)
+        with UPLOAD_SESSIONS_LOCK:
+            UPLOAD_SESSIONS[upload_id] = {
+                "upload_id": upload_id,
+                "filename": filename,
+                "expected_bytes": size_bytes,
+                "received_bytes": 0,
+                "path": tmp_name,
+                "created_at": time.time(),
+            }
+        self._send_json(HTTPStatus.OK, {"ok": True, "upload_id": upload_id})
+
+    def _handle_upload_chunk(self, raw_query: str) -> None:
+        query = urllib.parse.parse_qs(raw_query)
+        upload_id = (query.get("upload_id", [""])[0] or "").strip()
+        with UPLOAD_SESSIONS_LOCK:
+            sess = UPLOAD_SESSIONS.get(upload_id)
+        if not sess:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Upload session not found."})
+            return
+
+        tmp_path = Path(sess["path"])
+        try:
+            written = self._stream_body_to_file(tmp_path, append=True, max_total_bytes=MAX_UPLOAD_BYTES)
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
 
+        with UPLOAD_SESSIONS_LOCK:
+            sess["received_bytes"] += written
+            total_received = sess["received_bytes"]
+        self._send_json(HTTPStatus.OK, {"ok": True, "received_bytes": total_received})
+
+    def _handle_upload_finish(self) -> None:
+        try:
+            body = self._read_json_body()
+            upload_id = (body.get("upload_id") or "").strip()
+        except Exception as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid request: {exc}"})
+            return
+
+        with UPLOAD_SESSIONS_LOCK:
+            sess = UPLOAD_SESSIONS.pop(upload_id, None)
+        if not sess:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "Upload session not found."})
+            return
+
+        tmp_path = Path(sess["path"])
+        if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+            tmp_path.unlink(missing_ok=True)
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Log file is empty."})
+            return
+
+        size_bytes = tmp_path.stat().st_size
+        self._sse_headers()
+        sse_lock = threading.Lock()
+        t0 = time.time()
+        last_sent_pct = -1
+
+        def on_progress(bytes_read: int, total_bytes: int) -> None:
+            nonlocal last_sent_pct
+            pct = min(99, int((bytes_read / max(1, total_bytes)) * 100))
+            if pct != last_sent_pct:
+                last_sent_pct = pct
+                self._sse_send(
+                    "progress",
+                    {"phase": "parsing", "percent": pct, "bytes_read": bytes_read, "total_bytes": total_bytes},
+                    lock=sse_lock,
+                )
+
+        try:
+            log_id = uuid.uuid4().hex[:12]
+            parsed_log = parse_log_file(
+                log_id=log_id,
+                filename=sess["filename"],
+                file_path=tmp_path,
+                size_bytes=size_bytes,
+                owns_file=True,
+                progress_cb=on_progress,
+            )
+            store_parsed_log(parsed_log)
+            summary = self._finalize_parsed_summary(parsed_log, t0)
+            self._sse_send("done", {"ok": True, "summary": summary}, lock=sse_lock)
+        except (BrokenPipeError, ConnectionResetError):
+            tmp_path.unlink(missing_ok=True)
+        except Exception as exc:
+            tmp_path.unlink(missing_ok=True)
+            try:
+                self._sse_send("error", {"error": str(exc)}, lock=sse_lock)
+            except Exception:
+                pass
+
+    def _handle_static_upload(self) -> None:
         content_type = self.headers.get("Content-Type", "")
         filename = urllib.parse.unquote(self.headers.get("X-Filename", "uploaded.log")).strip() or "uploaded.log"
 
         if "application/json" in content_type:
             try:
+                body = self._read_body_bytes(max_bytes=MAX_JSON_BODY_BYTES)
                 data = json.loads(body.decode("utf-8"))
                 filename = (data.get("filename") or filename).strip() or "pasted.log"
                 text = data.get("content") or ""
@@ -470,47 +703,68 @@ class PortableLogHandler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid JSON payload: {exc}"})
                 return
-        elif "multipart/form-data" in content_type:
+
+            if not text.strip():
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Log file is empty."})
+                return
+
+            t0 = time.time()
+            log_id = uuid.uuid4().hex[:12]
+            parsed_log = parse_log_text(
+                log_id=log_id,
+                filename=Path(filename).name,
+                raw_text=text,
+                size_bytes=len(raw_bytes),
+                encoding=encoding,
+            )
+            store_parsed_log(parsed_log)
+            summary = self._finalize_parsed_summary(parsed_log, t0)
+            self._send_json(HTTPStatus.OK, {"ok": True, "summary": summary})
+            return
+
+        if "multipart/form-data" in content_type:
+            try:
+                body = self._read_body_bytes(max_bytes=MAX_JSON_BODY_BYTES)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
             parsed_part = parse_multipart_file(content_type, body)
             if not parsed_part:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "No file field found in multipart upload"})
                 return
             filename, raw_bytes = parsed_part
-            text, encoding = decode_log_bytes(raw_bytes)
+            fd, tmp_name = tempfile.mkstemp(prefix="logai_mp_", suffix=".log")
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            tmp_path.write_bytes(raw_bytes)
         else:
-            raw_bytes = body
-            text, encoding = decode_log_bytes(raw_bytes)
+            fd, tmp_name = tempfile.mkstemp(prefix="logai_raw_", suffix=".log")
+            os.close(fd)
+            tmp_path = Path(tmp_name)
+            try:
+                self._stream_body_to_file(tmp_path, append=False, max_total_bytes=MAX_UPLOAD_BYTES)
+            except ValueError as exc:
+                tmp_path.unlink(missing_ok=True)
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
 
-        if not text.strip():
+        if not tmp_path.is_file() or tmp_path.stat().st_size == 0:
+            tmp_path.unlink(missing_ok=True)
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "Log file is empty."})
             return
 
         t0 = time.time()
         log_id = uuid.uuid4().hex[:12]
-        parsed_log = parse_log_text(
+        parsed_log = parse_log_file(
             log_id=log_id,
             filename=Path(filename).name,
-            raw_text=text,
-            size_bytes=len(raw_bytes),
-            encoding=encoding,
+            file_path=tmp_path,
+            size_bytes=tmp_path.stat().st_size,
+            owns_file=True,
         )
         store_parsed_log(parsed_log)
-
-        # Estimate digest sizes so the UI shows accurate chunk counts per strategy
-        smart_chunks = build_smart_digest(parsed_log, max_chars=24000, errors_only=False)
-        err_chunks = build_smart_digest(parsed_log, max_chars=24000, errors_only=True)
-        parsed_log.summary["parse_ms"] = round((time.time() - t0) * 1000, 1)
-        parsed_log.summary["smart_digest_chars"] = sum(c["char_count"] for c in smart_chunks)
-        parsed_log.summary["smart_digest_chunks"] = len(smart_chunks)
-        parsed_log.summary["errors_digest_chunks"] = len(err_chunks)
-
-        self._send_json(
-            HTTPStatus.OK,
-            {
-                "ok": True,
-                "summary": parsed_log.summary,
-            },
-        )
+        summary = self._finalize_parsed_summary(parsed_log, t0)
+        self._send_json(HTTPStatus.OK, {"ok": True, "summary": summary})
 
     def _handle_ai_analyze(self) -> None:
         try:
@@ -524,10 +778,12 @@ class PortableLogHandler(BaseHTTPRequestHandler):
                 strategy = "smart"
             custom_prompt = (body.get("custom_prompt") or "").strip()
             lang = "en" if body.get("lang") == "en" else "fa"
-            chunk_chars = max(4000, min(80000, int(body.get("chunk_chars") or 24000)))
-            num_ctx = max(2048, min(131072, int(body.get("num_ctx") or 16384)))
-            parallel_workers = max(1, min(4, int(body.get("parallel_workers") or 2)))
+            chunk_chars = max(4000, min(80000, int(body.get("chunk_chars") or 16000)))
+            num_ctx = max(2048, min(131072, int(body.get("num_ctx") or 8192)))
+            parallel_workers = max(1, min(4, int(body.get("parallel_workers") or 1)))
             temperature = float(body.get("temperature") if body.get("temperature") is not None else 0.2)
+            think = bool(body.get("think", False))
+            use_gpu = bool(body.get("use_gpu", True))
         except Exception as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid request: {exc}"})
             return
@@ -544,21 +800,29 @@ class PortableLogHandler(BaseHTTPRequestHandler):
         summary_text = format_summary_for_llm(parsed_log)
 
         if strategy == "exhaustive":
-            chunks = chunk_log_entries(parsed_log.entries, max_chars=chunk_chars)
+            if parsed_log.file_path is None:
+                chunks = chunk_log_entries(parsed_log.entries, max_chars=chunk_chars)
+            else:
+                chunks = list(iter_exhaustive_chunks(parsed_log, max_chars=chunk_chars))
         elif strategy == "errors_only":
             chunks = build_smart_digest(parsed_log, max_chars=chunk_chars, errors_only=True)
             if not chunks:
-                chunks = chunk_log_entries(parsed_log.entries[:50], max_chars=chunk_chars)
+                chunks = build_smart_digest(parsed_log, max_chars=chunk_chars, errors_only=False)
+            if not chunks:
+                chunks = list(iter_exhaustive_chunks(parsed_log, max_chars=chunk_chars))[:1]
         else:
             # Default: Smart lossless full-log diagnostic digest
             if parsed_log.summary["char_count"] <= chunk_chars:
-                chunks = chunk_log_entries(parsed_log.entries, max_chars=chunk_chars)
+                chunks = list(iter_exhaustive_chunks(parsed_log, max_chars=chunk_chars))
             else:
                 chunks = build_smart_digest(parsed_log, max_chars=chunk_chars, errors_only=False)
 
         analyzed_chars = sum(c["char_count"] for c in chunks)
-        ollama_options = {"num_ctx": num_ctx, "temperature": temperature}
-        map_options = {"num_ctx": num_ctx, "temperature": temperature, "num_predict": 450}
+        ollama_options: dict[str, Any] = {"num_ctx": num_ctx, "temperature": temperature}
+        if use_gpu:
+            ollama_options["num_gpu"] = 999
+        map_options: dict[str, Any] = dict(ollama_options, num_predict=450)
+        llm_stats: dict[str, Any] = {}
 
         lang_directive = (
             "Respond entirely in clear, natural Persian (فارسی), keeping technical identifiers, error codes, stack traces, and line numbers (e.g. L42) in English/original form."
@@ -615,7 +879,9 @@ class PortableLogHandler(BaseHTTPRequestHandler):
                     model,
                     [{"role": "system", "content": system_msg}, {"role": "user", "content": user_msg}],
                     options=ollama_options,
+                    think=think,
                     abort_event=abort_event,
+                    stats_out=llm_stats,
                     on_token=lambda tok: self._sse_send("token", {"token": tok}, lock=sse_lock),
                 )
             else:
@@ -659,6 +925,7 @@ class PortableLogHandler(BaseHTTPRequestHandler):
                         model,
                         [{"role": "system", "content": map_system}, {"role": "user", "content": map_user}],
                         options=map_options,
+                        think=think,
                         abort_event=abort_event,
                     )
                     with count_lock:
@@ -710,12 +977,26 @@ class PortableLogHandler(BaseHTTPRequestHandler):
                     model,
                     [{"role": "system", "content": reduce_system}, {"role": "user", "content": reduce_user}],
                     options=ollama_options,
+                    think=think,
                     abort_event=abort_event,
+                    stats_out=llm_stats,
                     on_token=lambda tok: self._sse_send("token", {"token": tok}, lock=sse_lock),
                 )
 
             elapsed = round(time.time() - started_at, 2)
-            self._sse_send("done", {"elapsed_sec": elapsed, "report_length": len(final_report)}, lock=sse_lock)
+            ps_models = fetch_ollama_ps(ollama_url, timeout=3)
+            active_ps = next((m for m in ps_models if m.get("name") == model), ps_models[0] if ps_models else None)
+            self._sse_send(
+                "done",
+                {
+                    "elapsed_sec": elapsed,
+                    "report_length": len(final_report),
+                    "tok_per_sec": llm_stats.get("tok_per_sec"),
+                    "gpu_percent": active_ps.get("gpu_percent") if active_ps else None,
+                    "ps": ps_models,
+                },
+                lock=sse_lock,
+            )
 
         except (BrokenPipeError, ConnectionResetError):
             abort_event.set()
@@ -742,7 +1023,9 @@ class PortableLogHandler(BaseHTTPRequestHandler):
             question = (body.get("question") or "").strip()
             history = body.get("history") or []
             lang = "en" if body.get("lang") == "en" else "fa"
-            num_ctx = max(2048, min(131072, int(body.get("num_ctx") or 16384)))
+            num_ctx = max(2048, min(131072, int(body.get("num_ctx") or 8192)))
+            think = bool(body.get("think", False))
+            use_gpu = bool(body.get("use_gpu", True))
             analysis_context = (body.get("analysis_context") or "").strip()
         except Exception as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"Invalid request: {exc}"})
@@ -794,11 +1077,15 @@ class PortableLogHandler(BaseHTTPRequestHandler):
 
         self._sse_headers()
         try:
+            chat_options: dict[str, Any] = {"num_ctx": num_ctx, "temperature": 0.2}
+            if use_gpu:
+                chat_options["num_gpu"] = 999
             ollama_chat_stream(
                 ollama_url,
                 model,
                 messages,
-                options={"num_ctx": num_ctx, "temperature": 0.2},
+                options=chat_options,
+                think=think,
                 on_token=lambda tok: self._sse_send("token", {"token": tok}),
             )
             self._sse_send("done", {"ok": True})
@@ -811,12 +1098,24 @@ class PortableLogHandler(BaseHTTPRequestHandler):
                 pass
 
 
+def _is_port_free(host: str, port: int) -> bool:
+    """Check whether host:port can be bound cleanly without connecting to an existing server."""
+    bind_host = "127.0.0.1" if host == "0.0.0.0" else host
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)  # type: ignore[attr-defined]
+        try:
+            s.bind((bind_host, port))
+            return True
+        except OSError:
+            return False
+
+
 def find_available_port(host: str, preferred_port: int) -> int:
     """Return preferred_port (or the next free port in range) if available."""
     for candidate in range(preferred_port, preferred_port + 15):
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            if s.connect_ex((host, candidate)) != 0:
-                return candidate
+        if _is_port_free(host, candidate):
+            return candidate
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind((host, 0))
         return int(s.getsockname()[1])
@@ -842,7 +1141,9 @@ def main() -> None:
 
     app_url = f"http://{args.host}:{port}/"
     print("============================================================")
-    print("  logAnalysisAI v2.0 — Portable Ollama Full-Log Analyzer")
+    print("  logAnalysisAI v2.1.0 — Portable Ollama Full-Log Analyzer")
+    if port != args.port:
+        print(f"  [!] Port {args.port} is currently in use; switched to {port}.")
     print(f"  Web UI    : {app_url}")
     print(f"  Ollama URL: {ollama_url}")
     print("  Press Ctrl+C to stop.")

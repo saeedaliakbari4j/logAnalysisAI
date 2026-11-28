@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 import threading
 import unittest
 import urllib.request
@@ -13,12 +14,15 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from app import PortableLogHandler, build_sample_log
+from app import PortableLogHandler, build_sample_log, ollama_chat_stream
 from log_analyzer import (
     build_smart_digest,
     chunk_log_entries,
     decode_log_bytes,
     filter_entries,
+    filter_parsed_log,
+    iter_exhaustive_chunks,
+    parse_log_file,
     parse_log_text,
     search_relevant_excerpts,
 )
@@ -102,6 +106,48 @@ class LogAnalyzerTests(unittest.TestCase):
         combined = "\n".join(c["text"] for c in digest)
         self.assertIn("SQLTransientConnectionException", combined)
 
+    def test_streaming_parse_log_file_matches_and_supports_seek_and_search(self) -> None:
+        sample = build_sample_log()
+        repeated = "\n".join(
+            [f"2026-11-28 09:00:{i % 60:02d} INFO  [w1] Heartbeat #{i}" for i in range(600)]
+        )
+        full_text = f"{sample}\n{repeated}\n2026-11-28 09:10:00 ERROR [w9] Final disk failure on /mnt/data"
+
+        with tempfile.NamedTemporaryFile("wb", delete=False, suffix=".log") as tf:
+            tf.write(full_text.encode("utf-8"))
+            tmp_path = Path(tf.name)
+
+        try:
+            parsed = parse_log_file("disk1", "disk.log", tmp_path, tmp_path.stat().st_size, owns_file=True)
+            self.assertEqual(parsed.entries, [])
+            self.assertEqual(parsed.summary["levels"]["FATAL"], 1)
+            self.assertEqual(parsed.summary["levels"]["ERROR"], 6)
+            self.assertGreater(len(parsed.line_offsets), 2)
+
+            # Fast O(1) seek pagination past offset 500
+            page = filter_parsed_log(parsed, level="ALL", offset=500, limit=10)
+            self.assertEqual(page["total"], parsed.summary["total_lines"])
+            self.assertEqual(len(page["items"]), 10)
+            self.assertEqual(page["items"][0]["line_no"], 501)
+
+            # Streaming filtered search
+            found = filter_parsed_log(parsed, level="ERROR", query="Final disk failure")
+            self.assertEqual(found["total"], 1)
+            self.assertIn("Final disk failure", found["items"][0]["text"])
+
+            # Smart digest + Q&A excerpts + exhaustive iterator on disk-backed file
+            digest = build_smart_digest(parsed, max_chars=24000)
+            self.assertTrue(len(digest) >= 1)
+            self.assertIn("OutOfMemoryError", "\n".join(c["text"] for c in digest))
+            excerpts = search_relevant_excerpts(parsed, "Final disk failure")
+            self.assertIn("Final disk failure", excerpts)
+            ex_chunks = list(iter_exhaustive_chunks(parsed, max_chars=8000))
+            self.assertGreaterEqual(len(ex_chunks), 2)
+            parsed.close()
+            self.assertFalse(tmp_path.exists())
+        finally:
+            tmp_path.unlink(missing_ok=True)
+
 
 class ServerIntegrationTests(unittest.TestCase):
     @classmethod
@@ -142,6 +188,103 @@ class ServerIntegrationTests(unittest.TestCase):
         with urllib.request.urlopen(f"{base}/api/log/lines?log_id={log_id}&level=FATAL", timeout=5) as r:
             lines_res = json.loads(r.read().decode("utf-8"))
         self.assertGreaterEqual(lines_res["total"], 1)
+
+    def test_ollama_chat_stream_sends_think_false_and_gpu_options_and_retries_on_400(self) -> None:
+        from http.server import BaseHTTPRequestHandler
+
+        captured_payloads: list[dict] = []
+
+        class MockOllamaHandler(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                captured_payloads.append(body)
+                if "think" in body and len(captured_payloads) == 1:
+                    self.send_response(400)
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"unknown field think"}')
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/x-ndjson")
+                self.end_headers()
+                self.wfile.write(b'{"message":{"content":"OK"},"done":false}\n')
+                self.wfile.write(b'{"message":{"content":"!"},"done":true,"eval_count":20,"eval_duration":200000000}\n')
+
+        mock_server = ThreadingHTTPServer(("127.0.0.1", 0), MockOllamaHandler)
+        mock_port = mock_server.server_address[1]
+        t = threading.Thread(target=mock_server.serve_forever, daemon=True)
+        t.start()
+        try:
+            stats: dict = {}
+            out = ollama_chat_stream(
+                f"http://127.0.0.1:{mock_port}",
+                "qwen3.5:2b",
+                [{"role": "user", "content": "hi"}],
+                options={"num_ctx": 8192, "num_gpu": 999},
+                think=False,
+                stats_out=stats,
+            )
+            self.assertEqual(out, "OK!")
+            self.assertEqual(len(captured_payloads), 2)
+            self.assertIs(captured_payloads[0]["think"], False)
+            self.assertNotIn("think", captured_payloads[1])
+            self.assertEqual(captured_payloads[1]["options"]["num_gpu"], 999)
+            self.assertEqual(stats["tok_per_sec"], 100.0)
+        finally:
+            mock_server.shutdown()
+            mock_server.server_close()
+
+    def test_chunked_upload_and_sse_parse_pipeline(self) -> None:
+        base = f"http://127.0.0.1:{self.port}"
+        sample = build_sample_log().encode("utf-8")
+        mid = len(sample) // 2
+
+        init_req = urllib.request.Request(
+            f"{base}/api/log/upload/init",
+            data=json.dumps({"filename": "chunked.log", "size_bytes": len(sample)}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(init_req, timeout=5) as r:
+            upload_id = json.loads(r.read().decode("utf-8"))["upload_id"]
+
+        for part in (sample[:mid], sample[mid:]):
+            c_req = urllib.request.Request(
+                f"{base}/api/log/upload/chunk?upload_id={upload_id}",
+                data=part,
+                headers={"Content-Type": "application/octet-stream"},
+                method="POST",
+            )
+            with urllib.request.urlopen(c_req, timeout=5) as r:
+                self.assertTrue(json.loads(r.read().decode("utf-8"))["ok"])
+
+        fin_req = urllib.request.Request(
+            f"{base}/api/log/upload/finish",
+            data=json.dumps({"upload_id": upload_id}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        done_summary = None
+        with urllib.request.urlopen(fin_req, timeout=10) as r:
+            for raw in r:
+                line = raw.decode("utf-8", errors="replace").strip()
+                if line.startswith("data: "):
+                    payload = json.loads(line[6:])
+                    if "summary" in payload:
+                        done_summary = payload["summary"]
+
+        self.assertIsNotNone(done_summary)
+        assert done_summary is not None
+        self.assertEqual(done_summary["levels"]["FATAL"], 1)
+        self.assertEqual(done_summary["levels"]["ERROR"], 5)
+
+        with urllib.request.urlopen(f"{base}/api/log/lines?log_id={done_summary['log_id']}&offset=5&limit=5", timeout=5) as r:
+            lines_data = json.loads(r.read().decode("utf-8"))
+        self.assertEqual(len(lines_data["items"]), 5)
+        self.assertEqual(lines_data["items"][0]["line_no"], 6)
 
 
 if __name__ == "__main__":
