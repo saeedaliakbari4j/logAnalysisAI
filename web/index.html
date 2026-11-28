@@ -1,0 +1,281 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>logAnalysis | تحلیلگر پورتیبل لاگ با Ollama</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Navigation & Ollama Connection Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">⚡</div>
+        <div>
+          <h1 data-i18n="appTitle">تحلیلگر پورتیبل لاگ با Ollama</h1>
+          <p class="subtitle" data-i18n="appSubtitle">تحلیل کامل فایل‌های لاگ به‌صورت آفلاین و محلی بدون ارسال به اینترنت</p>
+        </div>
+      </div>
+
+      <div class="ollama-bar">
+        <div class="field-group">
+          <label for="ollamaUrl" data-i18n="ollamaUrlLabel">آدرس Ollama</label>
+          <input id="ollamaUrl" type="text" value="http://127.0.0.1:11434" dir="ltr" spellcheck="false" />
+        </div>
+
+        <div class="field-group">
+          <label for="modelSelect" data-i18n="modelLabel">مدل هوش مصنوعی</label>
+          <select id="modelSelect" dir="ltr">
+            <option value="">Loading models...</option>
+          </select>
+        </div>
+
+        <button id="refreshOllamaBtn" class="btn btn-secondary" type="button" title="Refresh Ollama models">
+          <span data-i18n="refreshBtn">بروزرسانی</span>
+        </button>
+
+        <div id="ollamaStatus" class="status-pill status-checking" dir="ltr">
+          <span class="dot"></span>
+          <span id="ollamaStatusText">Connecting...</span>
+        </div>
+
+        <button id="langToggleBtn" class="btn btn-ghost" type="button" dir="ltr">EN / فا</button>
+      </div>
+    </header>
+
+    <!-- Upload & Input Panel -->
+    <section class="card upload-card">
+      <div id="dropZone" class="drop-zone" tabindex="0">
+        <input id="fileInput" type="file" accept=".log,.txt,.json,.jsonl,.out,.err,.csv,text/*,*/*" hidden />
+        <div class="drop-icon">📄</div>
+        <div class="drop-text">
+          <strong data-i18n="dropTitle">فایل لاگ را اینجا بکشید و رها کنید یا کلیک کنید</strong>
+          <span data-i18n="dropHint">پشتیبانی از فایل‌های حجیم (.log, .txt, .json, .out) — تحلیل ۱۰۰٪ خطوط به صورت محلی</span>
+        </div>
+        <div class="drop-actions">
+          <button id="chooseFileBtn" class="btn btn-primary" type="button" data-i18n="chooseFileBtn">انتخاب فایل لاگ</button>
+          <button id="togglePasteBtn" class="btn btn-secondary" type="button" data-i18n="pasteBtn">چسباندن متن لاگ</button>
+          <button id="loadSampleBtn" class="btn btn-ghost" type="button" data-i18n="sampleBtn">بارگذاری لاگ نمونه</button>
+        </div>
+      </div>
+
+      <div id="pastePanel" class="paste-panel hidden">
+        <div class="paste-header">
+          <input id="pasteFilename" type="text" value="pasted-portal.log" dir="ltr" />
+          <button id="analyzePastedBtn" class="btn btn-primary" type="button" data-i18n="loadPastedBtn">پردازش متن لاگ</button>
+        </div>
+        <textarea id="pasteTextarea" rows="7" dir="ltr" placeholder="Paste raw log lines here..."></textarea>
+      </div>
+
+      <div id="fileBanner" class="file-banner hidden">
+        <div class="file-meta">
+          <span class="badge badge-info" id="metaFilename" dir="ltr">-</span>
+          <span id="metaSize">-</span>
+          <span id="metaEncoding" dir="ltr">-</span>
+          <span id="metaTimeSpan" dir="ltr">-</span>
+        </div>
+        <div id="modelCtxHint" class="ctx-hint" dir="ltr"></div>
+      </div>
+    </section>
+
+    <!-- Deterministic Full-Log Overview (Appears after log load) -->
+    <section id="overviewSection" class="hidden">
+      <div class="kpi-grid">
+        <div class="kpi-card">
+          <span class="kpi-label" data-i18n="kpiLines">کل خطوط</span>
+          <strong class="kpi-value" id="kpiTotalLines">0</strong>
+        </div>
+        <div class="kpi-card kpi-fatal">
+          <span class="kpi-label">FATAL / CRIT</span>
+          <strong class="kpi-value" id="kpiFatal">0</strong>
+        </div>
+        <div class="kpi-card kpi-error">
+          <span class="kpi-label">ERROR</span>
+          <strong class="kpi-value" id="kpiError">0</strong>
+        </div>
+        <div class="kpi-card kpi-warn">
+          <span class="kpi-label">WARN</span>
+          <strong class="kpi-value" id="kpiWarn">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label" data-i18n="kpiPatterns">الگوهای خطای یکتا</span>
+          <strong class="kpi-value" id="kpiPatterns">0</strong>
+        </div>
+        <div class="kpi-card">
+          <span class="kpi-label" data-i18n="kpiHttp">خطاهای HTTP 4xx/5xx</span>
+          <strong class="kpi-value" id="kpiHttpErrors">0</strong>
+        </div>
+      </div>
+
+      <!-- Density Timeline + Top Recurring Issues -->
+      <div class="analytics-grid">
+        <div class="card">
+          <div class="card-header">
+            <h2 data-i18n="timelineTitle">توزیع خطاها و هشدارها در طول فایل لاگ</h2>
+            <span class="muted-text" data-i18n="timelineHint">کلیک روی هر ستون برای مشاهده خطوط همان بخش</span>
+          </div>
+          <div id="timelineChart" class="timeline-chart" dir="ltr"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-header">
+            <h2 data-i18n="topIssuesTitle">پرتکرارترین خطاها و هشدارهای کل لاگ</h2>
+            <span id="topIssuesCount" class="badge badge-neutral">0</span>
+          </div>
+          <div id="topIssuesList" class="issues-list"></div>
+        </div>
+      </div>
+
+      <!-- Main Tabs -->
+      <div class="tabs-bar">
+        <button class="tab-btn active" data-tab="aiTab" data-i18n="tabAi">🤖 تحلیل هوشمند کل لاگ</button>
+        <button class="tab-btn" data-tab="explorerTab" data-i18n="tabExplorer">🔍 مرورگر کامل لاگ</button>
+        <button class="tab-btn" data-tab="chatTab" data-i18n="tabChat">💬 پرسش و پاسخ از لاگ</button>
+      </div>
+
+      <!-- TAB 1: AI Full-Log Analysis -->
+      <div id="aiTab" class="tab-pane active">
+        <div class="card">
+          <div class="ai-controls">
+            <div class="control-row">
+              <div class="field-group">
+                <label for="presetSelect" data-i18n="presetLabel">نوع تحلیل</label>
+                <select id="presetSelect">
+                  <option value="comprehensive" data-i18n="presetComp">تحلیل جامع کل لاگ (پیشنهادی)</option>
+                  <option value="errors" data-i18n="presetErr">عیب‌یابی خطاها و Stack Trace</option>
+                  <option value="security" data-i18n="presetSec">بررسی امنیتی و دسترسی‌ها</option>
+                  <option value="performance" data-i18n="presetPerf">بررسی عملکرد، تاخیر و تایم‌اوت</option>
+                  <option value="custom" data-i18n="presetCustom">پرامپت سفارشی</option>
+                </select>
+              </div>
+
+              <div class="field-group">
+                <label for="reportLangSelect" data-i18n="reportLangLabel">زبان گزارش</label>
+                <select id="reportLangSelect">
+                  <option value="fa">فارسی</option>
+                  <option value="en">English</option>
+                </select>
+              </div>
+
+              <div class="field-group">
+                <label for="chunkCharsInput" data-i18n="chunkSizeLabel">حجم هر بخش (کاراکتر)</label>
+                <input id="chunkCharsInput" type="number" min="3000" max="60000" step="1000" value="12000" dir="ltr" />
+              </div>
+
+              <div class="field-group">
+                <label for="numCtxInput" data-i18n="numCtxLabel">پنجره کانتکست (num_ctx)</label>
+                <input id="numCtxInput" type="number" min="2048" max="131072" step="1024" value="8192" dir="ltr" />
+              </div>
+            </div>
+
+            <div id="customPromptWrap" class="custom-prompt-wrap hidden">
+              <textarea id="customPromptInput" rows="3" placeholder="دستور تحلیل دلخواه خود را بنویسید..."></textarea>
+            </div>
+
+            <div class="action-row">
+              <button id="startAiBtn" class="btn btn-primary btn-lg" type="button" data-i18n="startAiBtn">
+                شروع تحلیل کامل با Ollama
+              </button>
+              <button id="stopAiBtn" class="btn btn-danger hidden" type="button" data-i18n="stopAiBtn">
+                توقف تحلیل
+              </button>
+              <div class="spacer"></div>
+              <button id="copyReportBtn" class="btn btn-secondary" type="button" disabled data-i18n="copyReportBtn">کپی گزارش</button>
+              <button id="downloadMdBtn" class="btn btn-secondary" type="button" disabled data-i18n="downloadMdBtn">دانلود Markdown</button>
+            </div>
+          </div>
+
+          <!-- Progress & Chunk Stream -->
+          <div id="aiProgressWrap" class="progress-wrap hidden">
+            <div class="progress-head">
+              <span id="aiProgressLabel">Preparing...</span>
+              <span id="aiProgressMeta" dir="ltr">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="aiProgressBar" class="progress-fill" style="width: 0%"></div>
+            </div>
+            <details id="chunkStreamDetails" class="chunk-details">
+              <summary data-i18n="chunkDetailsSummary">مشاهده گزارش لحظه‌ای بخش‌های لاگ (Map Phase)</summary>
+              <div id="chunkStreamLog" class="chunk-stream-log" dir="ltr"></div>
+            </details>
+          </div>
+
+          <!-- Final AI Report Output -->
+          <div id="aiReportContainer" class="report-container">
+            <div class="empty-state" data-i18n="reportPlaceholder">
+              پس از بارگذاری فایل لاگ و انتخاب مدل Ollama، دکمه «شروع تحلیل کامل» را بزنید تا کل لاگ بررسی و گزارش نهایی تولید شود.
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <!-- TAB 2: Log Explorer -->
+      <div id="explorerTab" class="tab-pane">
+        <div class="card">
+          <div class="explorer-toolbar">
+            <select id="levelFilter">
+              <option value="ALL">ALL LEVELS</option>
+              <option value="ERRORS_ONLY">FATAL + ERROR</option>
+              <option value="ISSUES">FATAL + ERROR + WARN</option>
+              <option value="FATAL">FATAL</option>
+              <option value="ERROR">ERROR</option>
+              <option value="WARN">WARN</option>
+              <option value="INFO">INFO</option>
+              <option value="DEBUG">DEBUG</option>
+            </select>
+
+            <input id="logSearchInput" type="search" dir="ltr" placeholder="Search log lines..." />
+            <label class="checkbox-label">
+              <input id="regexToggle" type="checkbox" />
+              <span>Regex</span>
+            </label>
+            <button id="searchLogBtn" class="btn btn-secondary" type="button" data-i18n="searchBtn">جستجو</button>
+            <div class="spacer"></div>
+            <div class="jump-box" dir="ltr">
+              <input id="jumpLineInput" type="number" min="1" placeholder="Line #" />
+              <button id="jumpLineBtn" class="btn btn-ghost" type="button">Go</button>
+            </div>
+          </div>
+
+          <div class="explorer-meta">
+            <span id="explorerCountInfo">0 lines</span>
+            <div class="pager">
+              <button id="prevPageBtn" class="btn btn-ghost btn-sm" type="button">◀</button>
+              <span id="pageIndicator" dir="ltr">1 / 1</span>
+              <button id="nextPageBtn" class="btn btn-ghost btn-sm" type="button">▶</button>
+            </div>
+          </div>
+
+          <div id="logLinesViewer" class="log-viewer" dir="ltr"></div>
+        </div>
+      </div>
+
+      <!-- TAB 3: Chat with Log -->
+      <div id="chatTab" class="tab-pane">
+        <div class="card chat-card">
+          <div class="chat-suggestions" id="chatSuggestions">
+            <button class="chip" type="button" data-q="علت اصلی خطاهای بحرانی در این لاگ چیست؟">علت اصلی خطاهای بحرانی چیست؟</button>
+            <button class="chip" type="button" data-q="کدام سرویس‌ها یا IPها بیشترین خطا را داشته‌اند؟">سرویس‌ها و IPهای پرخطا</button>
+            <button class="chip" type="button" data-q="ترتیب زمانی رخدادهای مهم تا بروز مشکل را فهرست کن">خط زمانی رخدادهای مهم</button>
+            <button class="chip" type="button" data-q="چه راهکارهای فوری برای رفع این مشکلات پیشنهاد می‌کنی؟">راهکارهای فوری رفع مشکل</button>
+          </div>
+
+          <div id="chatMessages" class="chat-messages">
+            <div class="empty-state" data-i18n="chatPlaceholder">
+              هر سوالی درباره محتوای این لاگ دارید بپرسید. پاسخ‌ها بر اساس خلاصه کل لاگ و خطوط مرتبط تولید می‌شوند.
+            </div>
+          </div>
+
+          <form id="chatForm" class="chat-form">
+            <input id="chatInput" type="text" autocomplete="off" placeholder="سوال خود را درباره لاگ بنویسید..." />
+            <button id="sendChatBtn" class="btn btn-primary" type="submit" data-i18n="sendBtn">ارسال</button>
+          </form>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>
