@@ -1,4 +1,4 @@
-# logAnalysis
+# logAnalysisAI
 
 A **100% portable, zero-dependency, offline** web application that connects to your local **Ollama** instance, accepts any log file, and analyzes the **entire log** — even large multi-megabyte files that exceed a single LLM context window.
 
@@ -37,8 +37,8 @@ A **100% portable, zero-dependency, offline** web application that connects to y
 
 ### Option 2: Run from Source
 ```bash
-git clone https://github.com/<USERNAME>/logAnalysis.git
-cd logAnalysis
+git clone https://github.com/saeedaliakbari/logAnalysisAI.git
+cd logAnalysisAI
 python app.py
 ```
 
@@ -62,7 +62,7 @@ python app.py --port 8765 --ollama-url http://127.0.0.1:11434
 ## Project Structure
 
 ```text
-logAnalysis/
+logAnalysisAI/
 ├── app.py              # Portable HTTP server, Ollama proxy & SSE streaming engine
 ├── log_analyzer.py     # Full-log parser, signature grouper, chunker & search
 ├── run.bat             # Windows one-click launcher

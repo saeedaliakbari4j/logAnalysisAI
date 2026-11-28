@@ -261,7 +261,7 @@ java.lang.OutOfMemoryError: Java heap space
 class PortableLogHandler(BaseHTTPRequestHandler):
     """HTTP request handler for static UI, log parsing APIs, and Ollama SSE streaming."""
 
-    server_version = "logAnalysis/1.0"
+    server_version = "logAnalysisAI/1.0"
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args: Any) -> None:
@@ -758,7 +758,7 @@ def main() -> None:
 
     app_url = f"http://{args.host}:{port}/"
     print("============================================================")
-    print("  logAnalysis — Portable Ollama Full-Log Analyzer")
+    print("  logAnalysisAI — Portable Ollama Full-Log Analyzer")
     print(f"  Web UI    : {app_url}")
     print(f"  Ollama URL: {ollama_url}")
     print("  Press Ctrl+C to stop.")
